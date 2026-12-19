@@ -386,7 +386,11 @@ function buildDefaultFields() {
   return fields;
 }
 
+const DEFAULT_ITEMS_PARAM = 'items';
+const MAX_BATCH_SIZE = 500;
+
 const DEFAULT_WEBHOOK_CONFIG = {
+  items_param: DEFAULT_ITEMS_PARAM,
   fields: buildDefaultFields(),
 };
 
@@ -412,8 +416,13 @@ function getPublicFieldSchema() {
  */
 function normalizeConfig(raw) {
   const fields = buildDefaultFields();
+  let items_param = DEFAULT_ITEMS_PARAM;
   if (!raw || typeof raw !== 'object') {
-    return { fields };
+    return { items_param, fields };
+  }
+
+  if (typeof raw.items_param === 'string' && raw.items_param.trim()) {
+    items_param = raw.items_param.trim();
   }
 
   // Legacy format fallback
@@ -448,7 +457,7 @@ function normalizeConfig(raw) {
     }
   }
 
-  return { fields };
+  return { items_param, fields };
 }
 
 function validateParamName(value, fieldLabel) {
@@ -596,11 +605,13 @@ function valuesEqual(def, dbValue, incomingValue) {
 
 function formatConfigResponse(config) {
   return {
+    items_param: config.items_param || DEFAULT_ITEMS_PARAM,
     fields: config.fields,
     // Convenience aliases for callers reading top-level legacy keys
     sku_param: config.fields.sku.param,
     product_name_param: config.fields.name.param,
     inventory_param: config.fields.stock_qty.param,
+    max_batch_size: MAX_BATCH_SIZE,
     schema: getPublicFieldSchema(),
     defaults: DEFAULT_WEBHOOK_CONFIG.fields,
   };
@@ -682,6 +693,14 @@ async function updateInventoryWebhookConfig(req, res, next) {
     const current = await getWebhookConfig();
     const updatedFields = {};
 
+    const itemsParamRaw =
+      body.items_param !== undefined ? body.items_param : current.items_param;
+    const itemsParamErr = validateParamName(itemsParamRaw, 'Batch Items Array');
+    if (itemsParamErr) {
+      return res.status(400).json({ success: false, message: itemsParamErr });
+    }
+    const updatedItemsParam = itemsParamRaw.trim();
+
     for (const def of FIELD_DEFINITIONS) {
       const rawEntry = incomingFields[def.key];
       const fallback = current.fields[def.key];
@@ -732,7 +751,7 @@ async function updateInventoryWebhookConfig(req, res, next) {
       seenParams.set(cfg.param, def.label);
     }
 
-    const updated = { fields: updatedFields };
+    const updated = { items_param: updatedItemsParam, fields: updatedFields };
     req.beforeState = current;
 
     const jsonStr = JSON.stringify(updated);
@@ -789,71 +808,74 @@ async function getInventoryWebhookLogs(req, res, next) {
   }
 }
 
-async function handleInventoryWebhook(req, res, next) {
-  try {
-    const payload = req.body;
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      return res.status(400).json({
+async function processSingleWebhookItem(payload, fieldsCfg) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {
+      httpStatus: 400,
+      body: {
         success: false,
         updated: false,
-        message: 'Request body must be a JSON object.',
-      });
-    }
+        message: 'Item payload must be a JSON object.',
+      },
+    };
+  }
 
-    const config = await getWebhookConfig();
-    const fieldsCfg = config.fields;
+  // 1. Primary lookup key: SKU (always required, always match)
+  const skuParam = fieldsCfg.sku.param;
+  const skuEntry = getValueByPath(payload, skuParam);
+  const sku =
+    skuEntry.found && skuEntry.value !== null && skuEntry.value !== undefined
+      ? String(skuEntry.value).trim()
+      : '';
 
-    // 1. Primary lookup key: SKU (always required, always match)
-    const skuParam = fieldsCfg.sku.param;
-    const skuEntry = getValueByPath(payload, skuParam);
-    const sku =
-      skuEntry.found && skuEntry.value !== null && skuEntry.value !== undefined
-        ? String(skuEntry.value).trim()
-        : '';
-
-    if (!sku) {
-      return res.status(400).json({
+  if (!sku) {
+    return {
+      httpStatus: 400,
+      body: {
         success: false,
         updated: false,
         message: `Missing or empty primary SKU parameter '${skuParam}'.`,
-      });
-    }
+      },
+    };
+  }
 
-    // 2. Find matching product or variant by SKU
-    let matchedType = null;
-    let productRow = null;
-    let variantRow = null;
+  // 2. Find matching product or variant by SKU
+  let matchedType = null;
+  let productRow = null;
+  let variantRow = null;
 
-    const productRows = await query(
-      'SELECT * FROM products WHERE sku = ? AND deleted_at IS NULL LIMIT 1',
+  const productRows = await query(
+    'SELECT * FROM products WHERE sku = ? AND deleted_at IS NULL LIMIT 1',
+    [sku]
+  );
+
+  if (productRows && productRows.length > 0) {
+    matchedType = 'product';
+    productRow = productRows[0];
+  } else {
+    const variantRows = await query(
+      `SELECT v.*
+       FROM product_variants v
+       JOIN products p ON p.id = v.product_id
+       WHERE v.sku = ? AND p.deleted_at IS NULL
+       LIMIT 1`,
       [sku]
     );
-
-    if (productRows && productRows.length > 0) {
-      matchedType = 'product';
-      productRow = productRows[0];
-    } else {
-      const variantRows = await query(
-        `SELECT v.*
-         FROM product_variants v
-         JOIN products p ON p.id = v.product_id
-         WHERE v.sku = ? AND p.deleted_at IS NULL
-         LIMIT 1`,
-        [sku]
+    if (variantRows && variantRows.length > 0) {
+      matchedType = 'variant';
+      variantRow = variantRows[0];
+      const parentRows = await query(
+        'SELECT * FROM products WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+        [variantRow.product_id]
       );
-      if (variantRows && variantRows.length > 0) {
-        matchedType = 'variant';
-        variantRow = variantRows[0];
-        const parentRows = await query(
-          'SELECT * FROM products WHERE id = ? AND deleted_at IS NULL LIMIT 1',
-          [variantRow.product_id]
-        );
-        productRow = parentRows && parentRows.length > 0 ? parentRows[0] : null;
-      }
+      productRow = parentRows && parentRows.length > 0 ? parentRows[0] : null;
     }
+  }
 
-    if (!matchedType || !productRow) {
-      return res.status(404).json({
+  if (!matchedType || !productRow) {
+    return {
+      httpStatus: 404,
+      body: {
         success: false,
         updated: false,
         message: `SKU '${sku}' not found. No changes applied.`,
@@ -861,95 +883,101 @@ async function handleInventoryWebhook(req, res, next) {
           sku,
           matched: false,
         },
-      });
-    }
-
-    // Helper to get the current DB value for any field definition
-    const getCurrentDbValue = (def) => {
-      if (matchedType === 'variant' && def.variantColumn) {
-        return variantRow[def.variantColumn];
-      }
-      return productRow[def.column];
+      },
     };
+  }
 
-    // 3. Validate & parse all active non-SKU fields
-    const validationErrors = [];
-    const mismatches = [];
-    const productUpdates = {};
-    const variantUpdates = {};
-    const changedFields = [];
-    const matchedFields = [{ field: 'sku', param: skuParam, value: sku }];
-    const ignoredPresent = [];
+  // Helper to get the current DB value for any field definition
+  const getCurrentDbValue = (def) => {
+    if (matchedType === 'variant' && def.variantColumn) {
+      return variantRow[def.variantColumn];
+    }
+    return productRow[def.column];
+  };
 
-    for (const def of FIELD_DEFINITIONS) {
-      if (def.key === 'sku') continue;
-      const cfg = fieldsCfg[def.key];
-      const entry = getValueByPath(payload, cfg.param);
+  // 3. Validate & parse all active non-SKU fields
+  const validationErrors = [];
+  const mismatches = [];
+  const productUpdates = {};
+  const variantUpdates = {};
+  const changedFields = [];
+  const matchedFields = [{ field: 'sku', param: skuParam, value: sku }];
+  const ignoredPresent = [];
 
-      if (cfg.mode === 'ignore') {
-        if (entry.found) ignoredPresent.push(def.key);
-        continue;
-      }
+  for (const def of FIELD_DEFINITIONS) {
+    if (def.key === 'sku') continue;
+    const cfg = fieldsCfg[def.key];
+    const entry = getValueByPath(payload, cfg.param);
 
-      if (!entry.found) {
-        // Optional omission: do not fail or overwrite when a secondary field is absent from payload
-        continue;
-      }
-
-      const parsed = parseFieldValue(def, entry.value);
-      if (!parsed.valid) {
-        validationErrors.push(`Invalid value for '${cfg.param}' (${def.label}): ${parsed.error}.`);
-        continue;
-      }
-
-      const currentValue = getCurrentDbValue(def);
-
-      if (cfg.mode === 'match') {
-        if (!valuesEqual(def, currentValue, parsed.value)) {
-          mismatches.push({
-            field: def.key,
-            label: def.label,
-            param: cfg.param,
-            expected: currentValue,
-            received: parsed.value,
-          });
-        } else {
-          matchedFields.push({
-            field: def.key,
-            param: cfg.param,
-            value: parsed.value,
-          });
-        }
-      } else if (cfg.mode === 'update') {
-        if (!valuesEqual(def, currentValue, parsed.value)) {
-          if (matchedType === 'variant' && def.variantColumn) {
-            variantUpdates[def.variantColumn] = parsed.value;
-          } else {
-            productUpdates[def.column] = parsed.value;
-          }
-          changedFields.push({
-            field: def.key,
-            label: def.label,
-            param: cfg.param,
-            target: matchedType === 'variant' && def.variantColumn ? 'variant' : 'product',
-            before: currentValue,
-            after: parsed.value,
-          });
-        }
-      }
+    if (cfg.mode === 'ignore') {
+      if (entry.found) ignoredPresent.push(def.key);
+      continue;
     }
 
-    if (validationErrors.length > 0) {
-      return res.status(400).json({
+    if (!entry.found) {
+      // Optional omission: do not fail or overwrite when a secondary field is absent from payload
+      continue;
+    }
+
+    const parsed = parseFieldValue(def, entry.value);
+    if (!parsed.valid) {
+      validationErrors.push(`Invalid value for '${cfg.param}' (${def.label}): ${parsed.error}.`);
+      continue;
+    }
+
+    const currentValue = getCurrentDbValue(def);
+
+    if (cfg.mode === 'match') {
+      if (!valuesEqual(def, currentValue, parsed.value)) {
+        mismatches.push({
+          field: def.key,
+          label: def.label,
+          param: cfg.param,
+          expected: currentValue,
+          received: parsed.value,
+        });
+      } else {
+        matchedFields.push({
+          field: def.key,
+          param: cfg.param,
+          value: parsed.value,
+        });
+      }
+    } else if (cfg.mode === 'update') {
+      if (!valuesEqual(def, currentValue, parsed.value)) {
+        if (matchedType === 'variant' && def.variantColumn) {
+          variantUpdates[def.variantColumn] = parsed.value;
+        } else {
+          productUpdates[def.column] = parsed.value;
+        }
+        changedFields.push({
+          field: def.key,
+          label: def.label,
+          param: cfg.param,
+          target: matchedType === 'variant' && def.variantColumn ? 'variant' : 'product',
+          before: currentValue,
+          after: parsed.value,
+        });
+      }
+    }
+  }
+
+  if (validationErrors.length > 0) {
+    return {
+      httpStatus: 400,
+      body: {
         success: false,
         updated: false,
         message: validationErrors.join(' '),
         data: { sku, errors: validationErrors },
-      });
-    }
+      },
+    };
+  }
 
-    if (mismatches.length > 0) {
-      return res.status(409).json({
+  if (mismatches.length > 0) {
+    return {
+      httpStatus: 409,
+      body: {
         success: false,
         updated: false,
         message: 'One or more match-only fields did not match the existing record. Update aborted.',
@@ -958,14 +986,17 @@ async function handleInventoryWebhook(req, res, next) {
           matched: false,
           mismatches,
         },
-      });
-    }
+      },
+    };
+  }
 
-    const hasProductUpdates = Object.keys(productUpdates).length > 0;
-    const hasVariantUpdates = Object.keys(variantUpdates).length > 0;
+  const hasProductUpdates = Object.keys(productUpdates).length > 0;
+  const hasVariantUpdates = Object.keys(variantUpdates).length > 0;
 
-    if (!hasProductUpdates && !hasVariantUpdates) {
-      return res.json({
+  if (!hasProductUpdates && !hasVariantUpdates) {
+    return {
+      httpStatus: 200,
+      body: {
         success: true,
         updated: false,
         message: 'SKU matched and all checks passed. No field values required updating.',
@@ -980,76 +1011,78 @@ async function handleInventoryWebhook(req, res, next) {
           updated_fields: [],
           ignored_fields_in_payload: ignoredPresent,
         },
-      });
-    }
+      },
+    };
+  }
 
-    // 4. Execute updates inside try/catch for clean FK/constraint errors
-    try {
-      if (hasProductUpdates) {
-        const cols = Object.keys(productUpdates);
-        const setClause = cols.map((c) => `\`${c}\` = ?`).join(', ');
-        const params = [...cols.map((c) => productUpdates[c]), productRow.id];
-        await query(`UPDATE products SET ${setClause} WHERE id = ?`, params);
-      }
-      if (hasVariantUpdates && variantRow) {
-        const cols = Object.keys(variantUpdates);
-        const setClause = cols.map((c) => `\`${c}\` = ?`).join(', ');
-        const params = [...cols.map((c) => variantUpdates[c]), variantRow.id];
-        await query(`UPDATE product_variants SET ${setClause} WHERE id = ?`, params);
-      }
-    } catch (dbErr) {
-      if (dbErr && dbErr.code === 'ER_NO_REFERENCED_ROW_2') {
-        return res.status(400).json({
+  // 4. Execute updates inside try/catch for clean FK/constraint errors
+  try {
+    if (hasProductUpdates) {
+      const cols = Object.keys(productUpdates);
+      const setClause = cols.map((c) => `\`${c}\` = ?`).join(', ');
+      const params = [...cols.map((c) => productUpdates[c]), productRow.id];
+      await query(`UPDATE products SET ${setClause} WHERE id = ?`, params);
+    }
+    if (hasVariantUpdates && variantRow) {
+      const cols = Object.keys(variantUpdates);
+      const setClause = cols.map((c) => `\`${c}\` = ?`).join(', ');
+      const params = [...cols.map((c) => variantUpdates[c]), variantRow.id];
+      await query(`UPDATE product_variants SET ${setClause} WHERE id = ?`, params);
+    }
+  } catch (dbErr) {
+    if (dbErr && dbErr.code === 'ER_NO_REFERENCED_ROW_2') {
+      return {
+        httpStatus: 400,
+        body: {
           success: false,
           updated: false,
           message: 'Referenced category_id or brand_id does not exist.',
-        });
-      }
-      throw dbErr;
+          data: { sku },
+        },
+      };
     }
+    throw dbErr;
+  }
 
-    // 5. Log update in inventory_log (stock change and/or field update audit summary)
-    const stockChange = changedFields.find((c) => c.field === 'stock_qty');
-    const currentStock =
-      matchedType === 'variant' ? Number(variantRow.stock_qty) : Number(productRow.stock_qty);
-    const qtyBefore = stockChange ? Number(stockChange.before) : currentStock;
-    const qtyAfter = stockChange ? Number(stockChange.after) : currentStock;
+  // 5. Log update in inventory_log (stock change and/or field update audit summary)
+  const stockChange = changedFields.find((c) => c.field === 'stock_qty');
+  const currentStock =
+    matchedType === 'variant' ? Number(variantRow.stock_qty) : Number(productRow.stock_qty);
+  const qtyBefore = stockChange ? Number(stockChange.before) : currentStock;
+  const qtyAfter = stockChange ? Number(stockChange.after) : currentStock;
 
-    const summary = changedFields
-      .map((c) => `${c.field}: ${c.before ?? 'null'} -> ${c.after ?? 'null'}`)
-      .join(', ');
+  const summary = changedFields
+    .map((c) => `${c.field}: ${c.before ?? 'null'} -> ${c.after ?? 'null'}`)
+    .join(', ');
 
-    await query(
-      `INSERT INTO inventory_log
-        (product_id, variant_id, movement, qty, qty_before, qty_after, ref_type, note, performed_by)
-       VALUES (?, ?, 'adjustment', ?, ?, ?, 'webhook', ?, NULL)`,
-      [
-        productRow.id,
-        variantRow ? variantRow.id : null,
-        Math.abs(qtyAfter - qtyBefore),
-        qtyBefore,
-        qtyAfter,
-        `Webhook updated [${summary}] for SKU ${sku}`,
-      ]
-    );
+  await query(
+    `INSERT INTO inventory_log
+      (product_id, variant_id, movement, qty, qty_before, qty_after, ref_type, note, performed_by)
+     VALUES (?, ?, 'adjustment', ?, ?, ?, 'webhook', ?, NULL)`,
+    [
+      productRow.id,
+      variantRow ? variantRow.id : null,
+      Math.abs(qtyAfter - qtyBefore),
+      qtyBefore,
+      qtyAfter,
+      `Webhook updated [${summary}] for SKU ${sku}`,
+    ]
+  );
 
-    if (stockChange) {
-      eventBus.emit('inventory.adjusted', {
-        product_id: productRow.id,
-        variant_id: variantRow ? variantRow.id : null,
-        qty_after: qtyAfter,
-        movement: 'adjustment',
-      });
-    }
-
-    eventBus.emit('product.changed', {
+  if (stockChange) {
+    eventBus.emit('inventory.adjusted', {
       product_id: productRow.id,
-      source: 'webhook',
+      variant_id: variantRow ? variantRow.id : null,
+      qty_after: qtyAfter,
+      movement: 'adjustment',
     });
+  }
 
-    await revalidateAndWarmProductCache();
-
-    res.json({
+  return {
+    httpStatus: 200,
+    didUpdate: true,
+    productId: productRow.id,
+    body: {
       success: true,
       updated: true,
       message: `Updated ${changedFields.length} field(s) successfully.`,
@@ -1068,7 +1101,136 @@ async function handleInventoryWebhook(req, res, next) {
           ? { inventory_before: qtyBefore, inventory_after: qtyAfter }
           : {}),
       },
-    });
+    },
+  };
+}
+
+function resolveWebhookItems(body, itemsParam) {
+  if (Array.isArray(body)) {
+    return { isBatch: true, items: body };
+  }
+  if (!body || typeof body !== 'object') {
+    return { isBatch: false, items: null };
+  }
+
+  const wrapped = getValueByPath(body, itemsParam);
+  if (wrapped.found && Array.isArray(wrapped.value)) {
+    return { isBatch: true, items: wrapped.value };
+  }
+
+  return { isBatch: false, items: [body] };
+}
+
+async function handleInventoryWebhook(req, res, next) {
+  try {
+    const config = await getWebhookConfig();
+    const { isBatch, items } = resolveWebhookItems(req.body, config.items_param);
+
+    if (!items) {
+      return res.status(400).json({
+        success: false,
+        updated: false,
+        message: `Request body must be a JSON object, a JSON array, or an object containing an array at '${config.items_param}'.`,
+      });
+    }
+
+    if (isBatch) {
+      if (items.length === 0) {
+        return res.status(400).json({
+          success: false,
+          updated: false,
+          message: 'Batch payload contains no items.',
+        });
+      }
+      if (items.length > MAX_BATCH_SIZE) {
+        return res.status(400).json({
+          success: false,
+          updated: false,
+          message: `Batch size (${items.length}) exceeds the maximum allowed (${MAX_BATCH_SIZE} items per request).`,
+        });
+      }
+
+      const results = [];
+      let updatedCount = 0;
+      let unchangedCount = 0;
+      let failedCount = 0;
+      const failureStatuses = new Set();
+
+      for (let idx = 0; idx < items.length; idx += 1) {
+        const outcome = await processSingleWebhookItem(items[idx], config.fields);
+        if (outcome.body.success) {
+          if (outcome.body.updated) updatedCount += 1;
+          else unchangedCount += 1;
+        } else {
+          failedCount += 1;
+          failureStatuses.add(outcome.httpStatus);
+        }
+
+        results.push({
+          index: idx,
+          status: outcome.httpStatus,
+          ...outcome.body,
+        });
+      }
+
+      if (updatedCount > 0) {
+        eventBus.emit('product.changed', {
+          batch_webhook: true,
+          updated_count: updatedCount,
+          source: 'webhook',
+        });
+        await revalidateAndWarmProductCache();
+      }
+
+      const summary = {
+        total: items.length,
+        updated: updatedCount,
+        unchanged: unchangedCount,
+        failed: failedCount,
+      };
+
+      if (failedCount === 0) {
+        return res.status(200).json({
+          success: true,
+          batch: true,
+          message: `Processed ${items.length} item(s): ${updatedCount} updated, ${unchangedCount} unchanged.`,
+          summary,
+          results,
+        });
+      }
+
+      if (updatedCount === 0 && unchangedCount === 0) {
+        const singleStatus = failureStatuses.size === 1 ? [...failureStatuses][0] : 400;
+        return res.status(singleStatus).json({
+          success: false,
+          batch: true,
+          message: `All ${items.length} item(s) failed to process.`,
+          summary,
+          results,
+        });
+      }
+
+      return res.status(207).json({
+        success: true,
+        partial: true,
+        batch: true,
+        message: `Processed ${items.length} item(s): ${updatedCount} updated, ${unchangedCount} unchanged, ${failedCount} failed.`,
+        summary,
+        results,
+      });
+    }
+
+    // Single-item request
+    const outcome = await processSingleWebhookItem(items[0], config.fields);
+    if (outcome.didUpdate) {
+      eventBus.emit('product.changed', {
+        product_id: outcome.productId,
+        source: 'webhook',
+      });
+      await revalidateAndWarmProductCache();
+    }
+
+    return res.status(outcome.httpStatus).json(outcome.body);
   } catch (error) {
     next(error);
   }
@@ -1077,6 +1239,7 @@ async function handleInventoryWebhook(req, res, next) {
 module.exports = {
   FIELD_DEFINITIONS,
   DEFAULT_WEBHOOK_CONFIG,
+  MAX_BATCH_SIZE,
   normalizeConfig,
   getWebhookConfig,
   getInventoryWebhookConfig,
