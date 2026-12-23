@@ -165,6 +165,7 @@ async function initDb() {
       cost_price            DECIMAL(12,2) NULL,
       sku                   VARCHAR(100) UNIQUE,
       barcode               VARCHAR(100),
+      batch_number          VARCHAR(100) NULL,
       tax_class             VARCHAR(80) DEFAULT 'standard',
       tax_rate              DECIMAL(5,2) DEFAULT 18.00,
       hsn_code              VARCHAR(20),
@@ -219,6 +220,7 @@ async function initDb() {
       product_id      INT UNSIGNED NOT NULL,
       sku             VARCHAR(100) UNIQUE NOT NULL,
       barcode         VARCHAR(100),
+      batch_number    VARCHAR(100) NULL,
       price           DECIMAL(12,2) NOT NULL,
       sale_price      DECIMAL(12,2) NULL,
       cost_price      DECIMAL(12,2) NULL,
@@ -920,6 +922,16 @@ async function initDb() {
   }
   try {
     await connection.query('ALTER TABLE users ADD COLUMN segment_tags JSON NULL');
+  } catch (e) {
+    // Ignore if column already exists
+  }
+  try {
+    await connection.query('ALTER TABLE products ADD COLUMN batch_number VARCHAR(100) NULL');
+  } catch (e) {
+    // Ignore if column already exists
+  }
+  try {
+    await connection.query('ALTER TABLE product_variants ADD COLUMN batch_number VARCHAR(100) NULL');
   } catch (e) {
     // Ignore if column already exists
   }

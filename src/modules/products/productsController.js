@@ -553,7 +553,10 @@ async function toggleProductStatus(req, res, next) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
 
-    const newStatus = is_active !== undefined ? (is_active ? 1 : 0) : (existing.is_active ? 0 : 1);
+    const newStatus =
+      is_active !== undefined
+        ? (is_active === true || is_active === 1 || is_active === '1' || is_active === 'true' ? 1 : 0)
+        : (existing.is_active ? 0 : 1);
 
     await query('UPDATE products SET is_active = ?, updated_at = NOW() WHERE id = ?', [newStatus, id]);
 

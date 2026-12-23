@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { query } = require('../../config/db');
 const { revalidateAndWarmProductCache } = require('../products/productsController');
 const eventBus = require('../../events/bus');
@@ -7,23 +8,27 @@ const REDIS_KEY = 'settings:inventory_webhook';
 const CACHE_TTL = 86400; // 24 hours
 
 const VALID_MODES = new Set(['ignore', 'match', 'update']);
+const VALID_BUSY_ACTIONS = new Set(['alter', 'view']);
+const PRICE_FIELD_KEYS = new Set(['base_price', 'sale_price', 'cost_price']);
 const PARAM_NAME_REGEX = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
+const DEFAULT_ITEMS_PARAM = 'items';
+const MAX_BATCH_SIZE = 500;
+const BUSY_COMPANY = 'Provoke Play Tech';
+const BUSY_FY = 'FY 2026-27';
+const BUSY_ROUTE_PATH = '/api/v1/webhooks/busy/provoke-play-tech/fy-2026-27/inventory';
+
 /**
  * Single source of truth for every product/variant field supported by the webhook.
- * - `key`: logical field identifier in webhook config
- * - `column`: column name on `products`
- * - `variantColumn`: column name on `product_variants` (if present on variants)
- * - `lockedMode`: if set, admin cannot change the mode (e.g., `sku` is always primary match)
  */
 const FIELD_DEFINITIONS = [
   // Identification
   {
     key: 'sku',
     group: 'Identification',
-    label: 'SKU',
-    description: 'Primary lookup key used to find the product or variant.',
+    label: 'SKU / Item Alias',
+    description: 'Primary lookup key used to find or upsert the product or variant.',
     defaultParam: 'sku',
     defaultMode: 'match',
     lockedMode: 'match',
@@ -31,12 +36,13 @@ const FIELD_DEFINITIONS = [
     nullable: false,
     column: 'sku',
     variantColumn: 'sku',
-    sample: 'PRD-1001',
+    sample: 'RC-102',
+    busyField: true,
   },
   {
     key: 'name',
     group: 'Identification',
-    label: 'Product Name',
+    label: 'Product Name / Item Name',
     description: 'Product title on the products table.',
     defaultParam: 'product_name',
     defaultMode: 'match',
@@ -45,7 +51,23 @@ const FIELD_DEFINITIONS = [
     maxLength: 255,
     column: 'name',
     variantColumn: null,
-    sample: 'Sample RC Car',
+    sample: 'Sample car',
+    busyField: true,
+  },
+  {
+    key: 'batch_number',
+    group: 'Identification',
+    label: 'Batch Number',
+    description: 'Batch number string (e.g. from BUSY inventory sync).',
+    defaultParam: 'batch_number',
+    defaultMode: 'ignore',
+    type: 'string',
+    nullable: true,
+    maxLength: 100,
+    column: 'batch_number',
+    variantColumn: 'batch_number',
+    sample: 'B-101',
+    busyField: true,
   },
   {
     key: 'barcode',
@@ -66,22 +88,23 @@ const FIELD_DEFINITIONS = [
   {
     key: 'base_price',
     group: 'Pricing',
-    label: 'Base Price',
-    description: 'Regular selling price (maps to price on variants).',
-    defaultParam: 'base_price',
+    label: 'Base Price / MRP',
+    description: 'Regular price / MRP (maps to price on variants). Zero/missing omitted on BUSY events.',
+    defaultParam: 'mrp',
     defaultMode: 'ignore',
     type: 'decimal',
     min: 0,
     nullable: false,
     column: 'base_price',
     variantColumn: 'price',
-    sample: 1499.0,
+    sample: 130,
+    busyField: true,
   },
   {
     key: 'sale_price',
     group: 'Pricing',
     label: 'Sale Price',
-    description: 'Discounted price (nullable to clear sale price).',
+    description: 'Discounted / sales price. Zero/missing omitted on BUSY events.',
     defaultParam: 'sale_price',
     defaultMode: 'ignore',
     type: 'decimal',
@@ -89,7 +112,8 @@ const FIELD_DEFINITIONS = [
     nullable: true,
     column: 'sale_price',
     variantColumn: 'sale_price',
-    sample: 1199.0,
+    sample: 100,
+    busyField: true,
   },
   {
     key: 'cost_price',
@@ -103,14 +127,14 @@ const FIELD_DEFINITIONS = [
     nullable: true,
     column: 'cost_price',
     variantColumn: 'cost_price',
-    sample: 750.0,
+    sample: 75,
   },
 
   // Inventory
   {
     key: 'stock_qty',
     group: 'Inventory',
-    label: 'Inventory / Stock Qty',
+    label: 'Inventory / Closing Stock',
     description: 'Available stock quantity (non-negative integer).',
     defaultParam: 'inventory',
     defaultMode: 'update',
@@ -120,6 +144,7 @@ const FIELD_DEFINITIONS = [
     column: 'stock_qty',
     variantColumn: 'stock_qty',
     sample: 25,
+    busyField: true,
   },
   {
     key: 'low_stock_threshold',
@@ -373,7 +398,14 @@ const FIELD_DEFINITIONS = [
   },
 ];
 
-const FIELD_MAP = new Map(FIELD_DEFINITIONS.map((f) => [f.key, f]));
+const BUSY_PRESET = {
+  sku: { param: 'sku', mode: 'match' },
+  stock_qty: { param: 'inventory', mode: 'update' },
+  name: { param: 'product_name', mode: 'update' },
+  sale_price: { param: 'sale_price', mode: 'update' },
+  base_price: { param: 'mrp', mode: 'update' },
+  batch_number: { param: 'batch_number', mode: 'update' },
+};
 
 function buildDefaultFields() {
   const fields = {};
@@ -386,11 +418,12 @@ function buildDefaultFields() {
   return fields;
 }
 
-const DEFAULT_ITEMS_PARAM = 'items';
-const MAX_BATCH_SIZE = 500;
-
 const DEFAULT_WEBHOOK_CONFIG = {
   items_param: DEFAULT_ITEMS_PARAM,
+  auth_enabled: false,
+  auth_key_hash: null,
+  auth_key_prefix: null,
+  auth_key_created_at: null,
   fields: buildDefaultFields(),
 };
 
@@ -406,23 +439,92 @@ function getPublicFieldSchema() {
     type: def.type,
     nullable: Boolean(def.nullable),
     supportsVariant: Boolean(def.variantColumn),
+    busyField: Boolean(def.busyField),
     sample: def.sample,
   }));
 }
 
-/**
- * Normalize either legacy { sku_param, product_name_param, inventory_param }
- * or new { fields: { [key]: { param, mode } } } into the canonical shape.
- */
+let batchColumnReadyPromise = null;
+async function ensureBatchNumberColumns() {
+  if (!batchColumnReadyPromise) {
+    batchColumnReadyPromise = (async () => {
+      try {
+        await query('ALTER TABLE products ADD COLUMN batch_number VARCHAR(100) NULL');
+      } catch (_) {}
+      try {
+        await query('ALTER TABLE product_variants ADD COLUMN batch_number VARCHAR(100) NULL');
+      } catch (_) {}
+    })();
+  }
+  return batchColumnReadyPromise;
+}
+
+function hashAuthKey(rawKey) {
+  return crypto.createHash('sha256').update(String(rawKey)).digest('hex');
+}
+
+function generateBearerKey() {
+  const raw = crypto.randomBytes(32).toString('base64url');
+  const key = `busy_${raw}`;
+  const prefix = `${key.slice(0, 9)}••••${key.slice(-4)}`;
+  return {
+    key,
+    hash: hashAuthKey(key),
+    prefix,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function verifyBearerToken(req, config) {
+  if (!config.auth_enabled || !config.auth_key_hash) {
+    return { ok: true, checked: false };
+  }
+
+  const header = req.headers?.authorization || req.headers?.Authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(String(header).trim());
+  if (!match || !match[1]) {
+    return { ok: false, checked: true, message: 'Unauthorized: missing Bearer Authorization header.' };
+  }
+
+  const providedHash = Buffer.from(hashAuthKey(match[1].trim()), 'hex');
+  const expectedHash = Buffer.from(String(config.auth_key_hash), 'hex');
+
+  if (
+    providedHash.length !== expectedHash.length ||
+    !crypto.timingSafeEqual(providedHash, expectedHash)
+  ) {
+    return { ok: false, checked: true, message: 'Unauthorized: invalid Bearer token.' };
+  }
+
+  return { ok: true, checked: true };
+}
+
 function normalizeConfig(raw) {
   const fields = buildDefaultFields();
   let items_param = DEFAULT_ITEMS_PARAM;
+  let auth_enabled = false;
+  let auth_key_hash = null;
+  let auth_key_prefix = null;
+  let auth_key_created_at = null;
+
   if (!raw || typeof raw !== 'object') {
-    return { items_param, fields };
+    return { items_param, auth_enabled, auth_key_hash, auth_key_prefix, auth_key_created_at, fields };
   }
 
   if (typeof raw.items_param === 'string' && raw.items_param.trim()) {
     items_param = raw.items_param.trim();
+  }
+
+  auth_enabled = Boolean(raw.auth_enabled);
+  auth_key_hash = typeof raw.auth_key_hash === 'string' && raw.auth_key_hash ? raw.auth_key_hash : null;
+  auth_key_prefix = typeof raw.auth_key_prefix === 'string' && raw.auth_key_prefix ? raw.auth_key_prefix : null;
+  auth_key_created_at =
+    typeof raw.auth_key_created_at === 'string' && raw.auth_key_created_at
+      ? raw.auth_key_created_at
+      : null;
+
+  if (!auth_key_hash) {
+    auth_enabled = false;
   }
 
   // Legacy format fallback
@@ -457,7 +559,53 @@ function normalizeConfig(raw) {
     }
   }
 
-  return { items_param, fields };
+  return {
+    items_param,
+    auth_enabled,
+    auth_key_hash,
+    auth_key_prefix,
+    auth_key_created_at,
+    fields,
+  };
+}
+
+function maskConfigForAudit(config) {
+  return {
+    items_param: config.items_param,
+    auth_enabled: Boolean(config.auth_enabled),
+    has_auth_key: Boolean(config.auth_key_hash),
+    auth_key_prefix: config.auth_key_prefix || null,
+    auth_key_created_at: config.auth_key_created_at || null,
+    fields: config.fields,
+  };
+}
+
+function formatConfigResponse(config) {
+  return {
+    items_param: config.items_param || DEFAULT_ITEMS_PARAM,
+    fields: config.fields,
+    auth: {
+      enabled: Boolean(config.auth_enabled && config.auth_key_hash),
+      configured: Boolean(config.auth_key_hash),
+      key_prefix: config.auth_key_prefix || null,
+      created_at: config.auth_key_created_at || null,
+    },
+    busy: {
+      company: BUSY_COMPANY,
+      financial_year: BUSY_FY,
+      section: 'inventory',
+      actions: ['alter', 'view'],
+      route_path: BUSY_ROUTE_PATH,
+      preset: BUSY_PRESET,
+    },
+    // Convenience aliases for callers reading top-level legacy keys
+    sku_param: config.fields.sku.param,
+    product_name_param: config.fields.name.param,
+    inventory_param: config.fields.stock_qty.param,
+    max_batch_size: MAX_BATCH_SIZE,
+    schema: getPublicFieldSchema(),
+    defaults: DEFAULT_WEBHOOK_CONFIG.fields,
+  };
 }
 
 function validateParamName(value, fieldLabel) {
@@ -485,7 +633,6 @@ function getValueByPath(obj, path) {
     return { found: false, value: undefined };
   }
 
-  // Prefer an exact own property match first (handles literal keys containing dots)
   if (Object.prototype.hasOwnProperty.call(obj, path)) {
     return { found: true, value: obj[path] };
   }
@@ -504,6 +651,20 @@ function getValueByPath(obj, path) {
     current = current[segment];
   }
   return { found: true, value: current };
+}
+
+function isZeroOrEmptyPrice(raw) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return true;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === '') return true;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n === 0;
+  }
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw === 0;
+  }
+  return false;
 }
 
 function parseFieldValue(def, raw) {
@@ -603,18 +764,31 @@ function valuesEqual(def, dbValue, incomingValue) {
   return String(dbValue).trim().toLowerCase() === String(incomingValue).trim().toLowerCase();
 }
 
-function formatConfigResponse(config) {
-  return {
-    items_param: config.items_param || DEFAULT_ITEMS_PARAM,
-    fields: config.fields,
-    // Convenience aliases for callers reading top-level legacy keys
-    sku_param: config.fields.sku.param,
-    product_name_param: config.fields.name.param,
-    inventory_param: config.fields.stock_qty.param,
-    max_batch_size: MAX_BATCH_SIZE,
-    schema: getPublicFieldSchema(),
-    defaults: DEFAULT_WEBHOOK_CONFIG.fields,
-  };
+function slugify(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 140);
+}
+
+async function saveWebhookConfig(config) {
+  const jsonStr = JSON.stringify(config);
+  await query(
+    `INSERT INTO settings (setting_key, setting_value, setting_group, description)
+     VALUES (?, ?, 'webhooks', 'Outward & BUSY product/inventory webhook configuration')
+     ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), setting_group = 'webhooks'`,
+    [SETTINGS_KEY, jsonStr]
+  );
+
+  try {
+    const redisClient = require('../../config/redis');
+    if (redisClient && redisClient.status === 'ready') {
+      await redisClient.setex(REDIS_KEY, CACHE_TTL, jsonStr);
+    }
+  } catch (redisErr) {
+    console.warn('[Redis] Inventory webhook config cache update error:', redisErr.message);
+  }
 }
 
 async function getWebhookConfig() {
@@ -680,7 +854,6 @@ async function updateInventoryWebhookConfig(req, res, next) {
       });
     }
 
-    // Build candidate fields object from either new `fields` or legacy flat keys
     const incomingFields =
       body.fields && typeof body.fields === 'object' && !Array.isArray(body.fields)
         ? body.fields
@@ -736,7 +909,6 @@ async function updateInventoryWebhookConfig(req, res, next) {
       };
     }
 
-    // Enforce unique parameter names across all active (match / update) fields
     const seenParams = new Map();
     for (const def of FIELD_DEFINITIONS) {
       const cfg = updatedFields[def.key];
@@ -751,30 +923,148 @@ async function updateInventoryWebhookConfig(req, res, next) {
       seenParams.set(cfg.param, def.label);
     }
 
-    const updated = { items_param: updatedItemsParam, fields: updatedFields };
-    req.beforeState = current;
+    // Preserve existing auth settings verbatim
+    const updated = {
+      items_param: updatedItemsParam,
+      auth_enabled: current.auth_enabled,
+      auth_key_hash: current.auth_key_hash,
+      auth_key_prefix: current.auth_key_prefix,
+      auth_key_created_at: current.auth_key_created_at,
+      fields: updatedFields,
+    };
+    req.beforeState = maskConfigForAudit(current);
 
-    const jsonStr = JSON.stringify(updated);
-    await query(
-      `INSERT INTO settings (setting_key, setting_value, setting_group, description)
-       VALUES (?, ?, 'webhooks', 'Outward product & inventory webhook field mapping')
-       ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), setting_group = 'webhooks'`,
-      [SETTINGS_KEY, jsonStr]
-    );
-
-    try {
-      const redisClient = require('../../config/redis');
-      if (redisClient && redisClient.status === 'ready') {
-        await redisClient.setex(REDIS_KEY, CACHE_TTL, jsonStr);
-      }
-    } catch (redisErr) {
-      console.warn('[Redis] Inventory webhook config cache update error:', redisErr.message);
-    }
+    await saveWebhookConfig(updated);
 
     res.json({
       success: true,
       message: 'Webhook field configuration saved successfully.',
       data: formatConfigResponse(updated),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+function logSafeAuthActivity(req, action, authState) {
+  eventBus.emit('activity.logged', {
+    user_id: req.user?.id || null,
+    user_role: req.user?.role || 'admin',
+    user_name: req.user?.name || 'Admin',
+    action,
+    module: 'webhooks',
+    target_id: SETTINGS_KEY,
+    before_state: null,
+    after_state: authState,
+    ip_address: req.ip || req.connection?.remoteAddress,
+    user_agent: req.headers?.['user-agent'],
+  });
+}
+
+async function generateWebhookAuthKey(req, res, next) {
+  try {
+    const current = await getWebhookConfig();
+    const generated = generateBearerKey();
+
+    const updated = {
+      ...current,
+      auth_enabled: true,
+      auth_key_hash: generated.hash,
+      auth_key_prefix: generated.prefix,
+      auth_key_created_at: generated.createdAt,
+    };
+
+    await saveWebhookConfig(updated);
+
+    const safeAuth = {
+      enabled: true,
+      configured: true,
+      key_prefix: generated.prefix,
+      created_at: generated.createdAt,
+    };
+    logSafeAuthActivity(req, 'generate_webhook_auth_key', safeAuth);
+
+    res.json({
+      success: true,
+      message: 'Bearer auth key generated and enabled. Copy it now — it will not be shown again.',
+      data: {
+        auth_key: generated.key,
+        auth: safeAuth,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function toggleWebhookAuth(req, res, next) {
+  try {
+    const { enabled } = req.body || {};
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'Boolean field "enabled" is required.',
+      });
+    }
+
+    const current = await getWebhookConfig();
+    if (enabled && !current.auth_key_hash) {
+      return res.status(400).json({
+        success: false,
+        message: 'Generate a Bearer auth key first before enabling authentication.',
+      });
+    }
+
+    const updated = {
+      ...current,
+      auth_enabled: enabled,
+    };
+    await saveWebhookConfig(updated);
+
+    const safeAuth = {
+      enabled: Boolean(updated.auth_enabled && updated.auth_key_hash),
+      configured: Boolean(updated.auth_key_hash),
+      key_prefix: updated.auth_key_prefix || null,
+      created_at: updated.auth_key_created_at || null,
+    };
+    logSafeAuthActivity(req, enabled ? 'enable_webhook_auth' : 'disable_webhook_auth', safeAuth);
+
+    res.json({
+      success: true,
+      message: enabled
+        ? 'Bearer authentication enabled for incoming webhooks.'
+        : 'Bearer authentication disabled for incoming webhooks.',
+      data: { auth: safeAuth },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function revokeWebhookAuthKey(req, res, next) {
+  try {
+    const current = await getWebhookConfig();
+    const updated = {
+      ...current,
+      auth_enabled: false,
+      auth_key_hash: null,
+      auth_key_prefix: null,
+      auth_key_created_at: null,
+    };
+    await saveWebhookConfig(updated);
+
+    const safeAuth = {
+      enabled: false,
+      configured: false,
+      key_prefix: null,
+      created_at: null,
+    };
+    logSafeAuthActivity(req, 'revoke_webhook_auth_key', safeAuth);
+
+    res.json({
+      success: true,
+      message: 'Bearer auth key revoked and authentication disabled.',
+      data: { auth: safeAuth },
     });
   } catch (error) {
     next(error);
@@ -808,7 +1098,213 @@ async function getInventoryWebhookLogs(req, res, next) {
   }
 }
 
-async function processSingleWebhookItem(payload, fieldsCfg) {
+function validateBusyHeaders(req, { requireHeaders = false } = {}) {
+  const rawSection = req.headers?.['x-busy-section'];
+  const rawAction = req.headers?.['x-busy-action'];
+  const hasBusyHeaders = rawSection !== undefined || rawAction !== undefined;
+
+  if (!requireHeaders && !hasBusyHeaders) {
+    return { ok: true, isBusy: false, section: null, action: 'alter' };
+  }
+
+  const section = String(rawSection ?? '').trim().toLowerCase();
+  const action = String(rawAction ?? '').trim().toLowerCase();
+
+  if (section !== 'inventory') {
+    return {
+      ok: false,
+      message: `Invalid or missing X-Busy-Section header '${rawSection ?? ''}'. Expected 'inventory'.`,
+    };
+  }
+
+  if (!VALID_BUSY_ACTIONS.has(action)) {
+    return {
+      ok: false,
+      message: `Invalid or missing X-Busy-Action header '${rawAction ?? ''}'. Expected 'alter' or 'view'.`,
+    };
+  }
+
+  return { ok: true, isBusy: true, section, action };
+}
+
+async function createProductFromBusyView(sku, payload, fieldsCfg, isBusy) {
+  const values = {
+    sku,
+    name: sku,
+    stock_qty: 0,
+    base_price: 0,
+    sale_price: null,
+    batch_number: null,
+  };
+  const extraProductCols = {};
+  const validationErrors = [];
+
+  for (const def of FIELD_DEFINITIONS) {
+    if (def.key === 'sku') continue;
+    const cfg = fieldsCfg[def.key];
+    if (cfg.mode === 'ignore') continue;
+
+    const entry = getValueByPath(payload, cfg.param);
+    if (!entry.found) continue;
+
+    // Missing or zero prices are omitted on BUSY events
+    if (isBusy && PRICE_FIELD_KEYS.has(def.key) && isZeroOrEmptyPrice(entry.value)) {
+      continue;
+    }
+
+    const parsed = parseFieldValue(def, entry.value);
+    if (!parsed.valid) {
+      validationErrors.push(`Invalid value for '${cfg.param}' (${def.label}): ${parsed.error}.`);
+      continue;
+    }
+
+    if (def.key === 'name' && parsed.value) values.name = parsed.value;
+    else if (def.key === 'stock_qty' && parsed.value !== null) values.stock_qty = parsed.value;
+    else if (def.key === 'base_price' && parsed.value !== null) values.base_price = parsed.value;
+    else if (def.key === 'sale_price') values.sale_price = parsed.value;
+    else if (def.key === 'batch_number') values.batch_number = parsed.value;
+    else if (cfg.mode === 'update' && def.column) {
+      extraProductCols[def.column] = parsed.value;
+    }
+  }
+
+  if (validationErrors.length > 0) {
+    return {
+      httpStatus: 400,
+      body: {
+        success: false,
+        created: false,
+        updated: false,
+        message: validationErrors.join(' '),
+        data: { sku, errors: validationErrors },
+      },
+    };
+  }
+
+  // If MRP (base_price) was omitted/zero but sale_price exists, mirror it so base_price NOT NULL is valid
+  if (!values.base_price && values.sale_price) {
+    values.base_price = values.sale_price;
+  }
+
+  const baseSlug = `${slugify(values.name) || 'product'}-${slugify(sku) || Date.now()}`.slice(0, 280);
+  const insertCols = [
+    'sku',
+    'name',
+    'slug',
+    'product_type',
+    'base_price',
+    'sale_price',
+    'stock_qty',
+    'batch_number',
+    'is_active',
+  ];
+  const insertVals = [
+    values.sku,
+    values.name,
+    baseSlug,
+    'simple',
+    values.base_price,
+    values.sale_price,
+    values.stock_qty,
+    values.batch_number,
+    1,
+  ];
+
+  for (const [col, val] of Object.entries(extraProductCols)) {
+    if (!insertCols.includes(col)) {
+      insertCols.push(col);
+      insertVals.push(val);
+    }
+  }
+
+  const buildInsertSql = () =>
+    `INSERT INTO products (${insertCols.map((c) => `\`${c}\``).join(', ')}) VALUES (${insertCols
+      .map(() => '?')
+      .join(', ')})`;
+
+  let insertResult;
+  try {
+    insertResult = await query(buildInsertSql(), insertVals);
+  } catch (dbErr) {
+    if (dbErr && dbErr.code === 'ER_DUP_ENTRY') {
+      const msg = String(dbErr.message || '');
+      if (msg.includes('slug')) {
+        insertVals[2] = `${baseSlug.slice(0, 270)}-${Date.now().toString(36)}`;
+        insertResult = await query(buildInsertSql(), insertVals);
+      } else {
+        // Concurrent insert for same SKU — signal caller to retry update
+        return { retryUpdate: true };
+      }
+    } else if (dbErr && dbErr.code === 'ER_NO_REFERENCED_ROW_2') {
+      return {
+        httpStatus: 400,
+        body: {
+          success: false,
+          created: false,
+          updated: false,
+          message: 'Referenced category_id or brand_id does not exist.',
+          data: { sku },
+        },
+      };
+    } else {
+      throw dbErr;
+    }
+  }
+
+  const productId = insertResult.insertId;
+  await query(
+    `INSERT INTO inventory_log
+      (product_id, variant_id, movement, qty, qty_before, qty_after, ref_type, note, performed_by)
+     VALUES (?, NULL, 'in', ?, 0, ?, 'webhook', ?, NULL)`,
+    [
+      productId,
+      values.stock_qty,
+      values.stock_qty,
+      `BUSY view snapshot created SKU ${sku} (stock: ${values.stock_qty}${
+        values.batch_number ? `, batch: ${values.batch_number}` : ''
+      })`,
+    ]
+  );
+
+  if (values.stock_qty > 0) {
+    eventBus.emit('inventory.adjusted', {
+      product_id: productId,
+      variant_id: null,
+      qty_after: values.stock_qty,
+      movement: 'in',
+    });
+  }
+
+  return {
+    httpStatus: 200,
+    didUpdate: true,
+    productId,
+    body: {
+      success: true,
+      created: true,
+      updated: true,
+      action: 'view',
+      message: `Product SKU '${sku}' created from snapshot.`,
+      data: {
+        matched: false,
+        created: true,
+        matched_type: 'product',
+        product_id: productId,
+        variant_id: null,
+        sku,
+        product_name: values.name,
+        inventory_after: values.stock_qty,
+        mrp: values.base_price,
+        sale_price: values.sale_price,
+        batch_number: values.batch_number,
+      },
+    },
+  };
+}
+
+async function processSingleWebhookItem(payload, fieldsCfg, options = {}) {
+  const { isBusy = false, action = 'alter', _isRetry = false } = options;
+
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return {
       httpStatus: 400,
@@ -872,12 +1368,22 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
     }
   }
 
+  // Handle missing SKU: `view` upserts, `alter` returns 404
   if (!matchedType || !productRow) {
+    if (action === 'view' && !_isRetry) {
+      const created = await createProductFromBusyView(sku, payload, fieldsCfg, isBusy);
+      if (created.retryUpdate) {
+        return processSingleWebhookItem(payload, fieldsCfg, { ...options, _isRetry: true });
+      }
+      return created;
+    }
+
     return {
       httpStatus: 404,
       body: {
         success: false,
         updated: false,
+        action,
         message: `SKU '${sku}' not found. No changes applied.`,
         data: {
           sku,
@@ -887,7 +1393,6 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
     };
   }
 
-  // Helper to get the current DB value for any field definition
   const getCurrentDbValue = (def) => {
     if (matchedType === 'variant' && def.variantColumn) {
       return variantRow[def.variantColumn];
@@ -903,6 +1408,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
   const changedFields = [];
   const matchedFields = [{ field: 'sku', param: skuParam, value: sku }];
   const ignoredPresent = [];
+  const omittedPrices = [];
 
   for (const def of FIELD_DEFINITIONS) {
     if (def.key === 'sku') continue;
@@ -915,7 +1421,13 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
     }
 
     if (!entry.found) {
-      // Optional omission: do not fail or overwrite when a secondary field is absent from payload
+      // Never replace missing fields with zero or null
+      continue;
+    }
+
+    // BUSY spec: "Missing or zero prices are omitted."
+    if (isBusy && PRICE_FIELD_KEYS.has(def.key) && isZeroOrEmptyPrice(entry.value)) {
+      omittedPrices.push(def.key);
       continue;
     }
 
@@ -968,6 +1480,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
       body: {
         success: false,
         updated: false,
+        action,
         message: validationErrors.join(' '),
         data: { sku, errors: validationErrors },
       },
@@ -980,6 +1493,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
       body: {
         success: false,
         updated: false,
+        action,
         message: 'One or more match-only fields did not match the existing record. Update aborted.',
         data: {
           sku,
@@ -999,6 +1513,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
       body: {
         success: true,
         updated: false,
+        action,
         message: 'SKU matched and all checks passed. No field values required updating.',
         data: {
           matched: true,
@@ -1010,6 +1525,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
           matched_fields: matchedFields,
           updated_fields: [],
           ignored_fields_in_payload: ignoredPresent,
+          ...(omittedPrices.length > 0 ? { omitted_zero_prices: omittedPrices } : {}),
         },
       },
     };
@@ -1036,6 +1552,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
         body: {
           success: false,
           updated: false,
+          action,
           message: 'Referenced category_id or brand_id does not exist.',
           data: { sku },
         },
@@ -1044,7 +1561,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
     throw dbErr;
   }
 
-  // 5. Log update in inventory_log (stock change and/or field update audit summary)
+  // 5. Log update in inventory_log
   const stockChange = changedFields.find((c) => c.field === 'stock_qty');
   const currentStock =
     matchedType === 'variant' ? Number(variantRow.stock_qty) : Number(productRow.stock_qty);
@@ -1065,7 +1582,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
       Math.abs(qtyAfter - qtyBefore),
       qtyBefore,
       qtyAfter,
-      `Webhook updated [${summary}] for SKU ${sku}`,
+      `${isBusy ? `BUSY ${action}` : 'Webhook'} updated [${summary}] for SKU ${sku}`,
     ]
   );
 
@@ -1085,6 +1602,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
     body: {
       success: true,
       updated: true,
+      action,
       message: `Updated ${changedFields.length} field(s) successfully.`,
       data: {
         matched: true,
@@ -1097,6 +1615,7 @@ async function processSingleWebhookItem(payload, fieldsCfg) {
         matched_fields: matchedFields,
         updated_fields: changedFields,
         ignored_fields_in_payload: ignoredPresent,
+        ...(omittedPrices.length > 0 ? { omitted_zero_prices: omittedPrices } : {}),
         ...(stockChange
           ? { inventory_before: qtyBefore, inventory_after: qtyAfter }
           : {}),
@@ -1121,11 +1640,37 @@ function resolveWebhookItems(body, itemsParam) {
   return { isBatch: false, items: [body] };
 }
 
-async function handleInventoryWebhook(req, res, next) {
+async function handleWebhookRequest(req, res, next, { requireBusyHeaders = false } = {}) {
   try {
     const config = await getWebhookConfig();
-    const { isBatch, items } = resolveWebhookItems(req.body, config.items_param);
 
+    // 1. Bearer authentication check (enforced when enabled in admin panel)
+    const authCheck = verifyBearerToken(req, config);
+    if (!authCheck.ok) {
+      return res.status(401).json({
+        success: false,
+        message: authCheck.message,
+      });
+    }
+
+    // 2. BUSY section/action header check
+    const busyCheck = validateBusyHeaders(req, { requireHeaders: requireBusyHeaders });
+    if (!busyCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        message: busyCheck.message,
+      });
+    }
+
+  // 3. Ensure batch_number column exists when batch_number is active OR on BUSY `view` snapshot inserts
+    if (
+      (config.fields.batch_number && config.fields.batch_number.mode !== 'ignore') ||
+      busyCheck.action === 'view'
+    ) {
+      await ensureBatchNumberColumns();
+    }
+
+    const { isBatch, items } = resolveWebhookItems(req.body, config.items_param);
     if (!items) {
       return res.status(400).json({
         success: false,
@@ -1133,6 +1678,11 @@ async function handleInventoryWebhook(req, res, next) {
         message: `Request body must be a JSON object, a JSON array, or an object containing an array at '${config.items_param}'.`,
       });
     }
+
+    const itemOpts = {
+      isBusy: busyCheck.isBusy,
+      action: busyCheck.action,
+    };
 
     if (isBatch) {
       if (items.length === 0) {
@@ -1152,14 +1702,16 @@ async function handleInventoryWebhook(req, res, next) {
 
       const results = [];
       let updatedCount = 0;
+      let createdCount = 0;
       let unchangedCount = 0;
       let failedCount = 0;
       const failureStatuses = new Set();
 
       for (let idx = 0; idx < items.length; idx += 1) {
-        const outcome = await processSingleWebhookItem(items[idx], config.fields);
+        const outcome = await processSingleWebhookItem(items[idx], config.fields, itemOpts);
         if (outcome.body.success) {
-          if (outcome.body.updated) updatedCount += 1;
+          if (outcome.body.created) createdCount += 1;
+          else if (outcome.body.updated) updatedCount += 1;
           else unchangedCount += 1;
         } else {
           failedCount += 1;
@@ -1173,17 +1725,19 @@ async function handleInventoryWebhook(req, res, next) {
         });
       }
 
-      if (updatedCount > 0) {
+      const totalMutated = updatedCount + createdCount;
+      if (totalMutated > 0) {
         eventBus.emit('product.changed', {
           batch_webhook: true,
-          updated_count: updatedCount,
-          source: 'webhook',
+          updated_count: totalMutated,
+          source: busyCheck.isBusy ? 'busy_webhook' : 'webhook',
         });
         await revalidateAndWarmProductCache();
       }
 
       const summary = {
         total: items.length,
+        created: createdCount,
         updated: updatedCount,
         unchanged: unchangedCount,
         failed: failedCount,
@@ -1193,17 +1747,19 @@ async function handleInventoryWebhook(req, res, next) {
         return res.status(200).json({
           success: true,
           batch: true,
-          message: `Processed ${items.length} item(s): ${updatedCount} updated, ${unchangedCount} unchanged.`,
+          action: busyCheck.action,
+          message: `Processed ${items.length} item(s): ${createdCount} created, ${updatedCount} updated, ${unchangedCount} unchanged.`,
           summary,
           results,
         });
       }
 
-      if (updatedCount === 0 && unchangedCount === 0) {
+      if (totalMutated === 0 && unchangedCount === 0) {
         const singleStatus = failureStatuses.size === 1 ? [...failureStatuses][0] : 400;
         return res.status(singleStatus).json({
           success: false,
           batch: true,
+          action: busyCheck.action,
           message: `All ${items.length} item(s) failed to process.`,
           summary,
           results,
@@ -1214,18 +1770,19 @@ async function handleInventoryWebhook(req, res, next) {
         success: true,
         partial: true,
         batch: true,
-        message: `Processed ${items.length} item(s): ${updatedCount} updated, ${unchangedCount} unchanged, ${failedCount} failed.`,
+        action: busyCheck.action,
+        message: `Processed ${items.length} item(s): ${createdCount} created, ${updatedCount} updated, ${unchangedCount} unchanged, ${failedCount} failed.`,
         summary,
         results,
       });
     }
 
     // Single-item request
-    const outcome = await processSingleWebhookItem(items[0], config.fields);
+    const outcome = await processSingleWebhookItem(items[0], config.fields, itemOpts);
     if (outcome.didUpdate) {
       eventBus.emit('product.changed', {
         product_id: outcome.productId,
-        source: 'webhook',
+        source: busyCheck.isBusy ? 'busy_webhook' : 'webhook',
       });
       await revalidateAndWarmProductCache();
     }
@@ -1236,14 +1793,28 @@ async function handleInventoryWebhook(req, res, next) {
   }
 }
 
+async function handleInventoryWebhook(req, res, next) {
+  return handleWebhookRequest(req, res, next, { requireBusyHeaders: false });
+}
+
+async function handleBusyInventoryWebhook(req, res, next) {
+  return handleWebhookRequest(req, res, next, { requireBusyHeaders: true });
+}
+
 module.exports = {
   FIELD_DEFINITIONS,
+  BUSY_PRESET,
+  BUSY_ROUTE_PATH,
   DEFAULT_WEBHOOK_CONFIG,
   MAX_BATCH_SIZE,
   normalizeConfig,
   getWebhookConfig,
   getInventoryWebhookConfig,
   updateInventoryWebhookConfig,
+  generateWebhookAuthKey,
+  toggleWebhookAuth,
+  revokeWebhookAuthKey,
   getInventoryWebhookLogs,
   handleInventoryWebhook,
+  handleBusyInventoryWebhook,
 };
