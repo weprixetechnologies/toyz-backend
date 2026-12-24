@@ -976,6 +976,7 @@ async function initDb() {
         rating       TINYINT UNSIGNED DEFAULT 5,
         sort_order   INT DEFAULT 0,
         is_active    TINYINT(1) DEFAULT 1,
+        is_demo      TINYINT(1) DEFAULT 0,
         created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         INDEX idx_hr_active_sort (is_active, sort_order, id)

@@ -4,7 +4,12 @@ const { query } = require('../../config/db');
 const redisClient = require('../../config/redis');
 const StorageService = require('../../utils/bunnyUpload');
 const { optimizeImage, isCompressibleImage } = require('../../utils/imageOptimizer');
-const { SECTION_SETTINGS_KEY, DEFAULT_SECTION } = require('./homepageReviewsModel');
+const {
+  SECTION_SETTINGS_KEY,
+  DEMO_TEMPLATE_SETTINGS_KEY,
+  DEFAULT_SECTION,
+  FACTORY_DEMO_TEMPLATE,
+} = require('./homepageReviewsModel');
 
 const CACHE_KEY = 'homepage_reviews:public';
 const CACHE_TTL = 3600; // 1 hour
@@ -111,21 +116,244 @@ async function getPublicHomepageReviews(req, res, next) {
   }
 }
 
+async function ensureIsDemoColumn() {
+  try {
+    await query('ALTER TABLE homepage_reviews ADD COLUMN is_demo TINYINT(1) DEFAULT 0');
+  } catch (_) {}
+}
+
+function sanitizeDemoTemplate(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return JSON.parse(JSON.stringify(FACTORY_DEMO_TEMPLATE));
+  }
+  const sec = raw.section && typeof raw.section === 'object' ? raw.section : {};
+  const reviews = Array.isArray(raw.reviews)
+    ? raw.reviews
+        .map((r) => {
+          if (!r || typeof r !== 'object') return null;
+          const author_name = String(r.author_name || '').trim().slice(0, 150);
+          const quote = String(r.quote || '').trim();
+          if (!author_name || !quote) return null;
+          return {
+            author_name,
+            author_role: r.author_role ? String(r.author_role).trim().slice(0, 150) : '',
+            avatar_url: r.avatar_url ? String(r.avatar_url).trim().slice(0, 500) : '',
+            quote,
+            rating: Math.min(5, Math.max(1, parseInt(r.rating, 10) || 5)),
+          };
+        })
+        .filter(Boolean)
+    : [];
+
+  return {
+    section: {
+      enabled: sec.enabled !== false && sec.enabled !== 0,
+      subtitle:
+        typeof sec.subtitle === 'string'
+          ? sec.subtitle.trim().slice(0, 120)
+          : FACTORY_DEMO_TEMPLATE.section.subtitle,
+      title:
+        typeof sec.title === 'string' && sec.title.trim()
+          ? sec.title.trim().slice(0, 180)
+          : FACTORY_DEMO_TEMPLATE.section.title,
+    },
+    reviews:
+      reviews.length > 0
+        ? reviews
+        : JSON.parse(JSON.stringify(FACTORY_DEMO_TEMPLATE.reviews)),
+  };
+}
+
+async function getDemoTemplate() {
+  try {
+    const rows = await query(
+      'SELECT setting_value FROM settings WHERE setting_key = ? LIMIT 1',
+      [DEMO_TEMPLATE_SETTINGS_KEY]
+    );
+    if (rows && rows.length > 0 && rows[0].setting_value) {
+      return sanitizeDemoTemplate(JSON.parse(rows[0].setting_value));
+    }
+  } catch (err) {
+    console.warn('[HomepageReviews] Failed to read demo template:', err.message);
+  }
+  return JSON.parse(JSON.stringify(FACTORY_DEMO_TEMPLATE));
+}
+
+async function saveDemoTemplateToDb(template) {
+  await query(
+    `INSERT INTO settings (setting_key, setting_value, setting_group, description)
+     VALUES (?, ?, 'general', 'Editable demo template for homepage reviews')
+     ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+    [DEMO_TEMPLATE_SETTINGS_KEY, JSON.stringify(template)]
+  );
+}
+
 /**
  * GET /api/v1/homepage-reviews/admin
  */
 async function getAdminHomepageReviews(req, res, next) {
   try {
-    const [section, reviews] = await Promise.all([
+    const [section, reviews, demoTemplate] = await Promise.all([
       getSectionConfig(),
       query('SELECT * FROM homepage_reviews ORDER BY sort_order ASC, id ASC'),
+      getDemoTemplate(),
     ]);
+
+    const list = reviews || [];
+    const demoCount = list.filter((r) => Boolean(r.is_demo)).length;
 
     res.json({
       success: true,
       data: {
         section,
-        reviews: reviews || [],
+        reviews: list,
+        demo_template: demoTemplate,
+        demo_count: demoCount,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * PUT /api/v1/homepage-reviews/admin/demo-template
+ */
+async function updateDemoTemplate(req, res, next) {
+  try {
+    const cleaned = sanitizeDemoTemplate(req.body);
+    await saveDemoTemplateToDb(cleaned);
+    res.json({
+      success: true,
+      message: 'Demo template saved.',
+      data: { demo_template: cleaned },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/homepage-reviews/admin/demo/load
+ * Loads the saved demo template into homepage_reviews (marked is_demo = 1).
+ */
+async function loadDemoReviews(req, res, next) {
+  try {
+    await ensureIsDemoColumn();
+    const { replace_existing_demo = true, apply_section = true } = req.body || {};
+    const template = await getDemoTemplate();
+
+    if (replace_existing_demo) {
+      await query('DELETE FROM homepage_reviews WHERE is_demo = 1');
+    }
+
+    const [{ maxSort }] = await query(
+      'SELECT COALESCE(MAX(sort_order), 0) AS maxSort FROM homepage_reviews'
+    );
+    let nextSort = Number(maxSort || 0) + 1;
+
+    for (const rev of template.reviews) {
+      await query(
+        `INSERT INTO homepage_reviews (author_name, author_role, avatar_url, quote, rating, sort_order, is_active, is_demo)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 1)`,
+        [
+          rev.author_name,
+          rev.author_role || null,
+          rev.avatar_url || null,
+          rev.quote,
+          rev.rating || 5,
+          nextSort++,
+        ]
+      );
+    }
+
+    if (apply_section && template.section) {
+      await query(
+        `INSERT INTO settings (setting_key, setting_value, setting_group, description)
+         VALUES (?, ?, 'general', 'Homepage testimonials section title, subtitle, and visibility')
+         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+        [SECTION_SETTINGS_KEY, JSON.stringify(template.section)]
+      );
+    }
+
+    await bustCaches();
+
+    res.json({
+      success: true,
+      message: `Loaded ${template.reviews.length} demo review(s) onto the homepage.`,
+      data: {
+        loaded_count: template.reviews.length,
+        demo_template: template,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/v1/homepage-reviews/admin/demo/reset
+ * Resets demo rows (only is_demo = 1; real reviews are never deleted).
+ * - restore_factory: resets the saved demo template back to factory defaults
+ * - auto_load: automatically reloads fresh demo rows after clearing
+ */
+async function resetDemoReviews(req, res, next) {
+  try {
+    await ensureIsDemoColumn();
+    const { restore_factory = true, auto_load = true } = req.body || {};
+
+    await query('DELETE FROM homepage_reviews WHERE is_demo = 1');
+
+    let template;
+    if (restore_factory) {
+      template = JSON.parse(JSON.stringify(FACTORY_DEMO_TEMPLATE));
+      await saveDemoTemplateToDb(template);
+    } else {
+      template = await getDemoTemplate();
+    }
+
+    let loadedCount = 0;
+    if (auto_load) {
+      const [{ maxSort }] = await query(
+        'SELECT COALESCE(MAX(sort_order), 0) AS maxSort FROM homepage_reviews'
+      );
+      let nextSort = Number(maxSort || 0) + 1;
+
+      for (const rev of template.reviews) {
+        await query(
+          `INSERT INTO homepage_reviews (author_name, author_role, avatar_url, quote, rating, sort_order, is_active, is_demo)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 1)`,
+          [
+            rev.author_name,
+            rev.author_role || null,
+            rev.avatar_url || null,
+            rev.quote,
+            rev.rating || 5,
+            nextSort++,
+          ]
+        );
+        loadedCount += 1;
+      }
+
+      await query(
+        `INSERT INTO settings (setting_key, setting_value, setting_group, description)
+         VALUES (?, ?, 'general', 'Homepage testimonials section title, subtitle, and visibility')
+         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+        [SECTION_SETTINGS_KEY, JSON.stringify(template.section)]
+      );
+    }
+
+    await bustCaches();
+
+    res.json({
+      success: true,
+      message: auto_load
+        ? `Demo reset & auto-loaded ${loadedCount} fresh demo review(s).`
+        : 'Demo reviews cleared (real reviews untouched).',
+      data: {
+        loaded_count: loadedCount,
+        restored_factory: Boolean(restore_factory),
+        demo_template: template,
       },
     });
   } catch (error) {
@@ -396,6 +624,9 @@ module.exports = {
   getPublicHomepageReviews,
   getAdminHomepageReviews,
   updateSectionConfig,
+  updateDemoTemplate,
+  loadDemoReviews,
+  resetDemoReviews,
   uploadAvatar,
   createReview,
   reorderReviews,

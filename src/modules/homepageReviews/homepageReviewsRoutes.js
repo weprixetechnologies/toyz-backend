@@ -27,6 +27,27 @@ router.put(
   activityLogger('homepage_reviews', 'update_section_config'),
   controller.updateSectionConfig
 );
+router.put(
+  '/admin/demo-template',
+  authMiddleware,
+  roleGuard('admin', 'superadmin'),
+  activityLogger('homepage_reviews', 'update_demo_template'),
+  controller.updateDemoTemplate
+);
+router.post(
+  '/admin/demo/load',
+  authMiddleware,
+  roleGuard('admin', 'superadmin'),
+  activityLogger('homepage_reviews', 'load_demo_reviews'),
+  controller.loadDemoReviews
+);
+router.post(
+  '/admin/demo/reset',
+  authMiddleware,
+  roleGuard('admin', 'superadmin'),
+  activityLogger('homepage_reviews', 'reset_demo_reviews'),
+  controller.resetDemoReviews
+);
 router.post(
   '/admin/upload-avatar',
   authMiddleware,
