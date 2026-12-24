@@ -2,6 +2,101 @@ const { query } = require('../../config/db');
 const StorageService = require('../../utils/bunnyUpload');
 const { resolvePrice } = require('../../utils/priceResolver');
 const redisClient = require('../../config/redis');
+const { purgePattern } = require('../../cache/cacheAside');
+const { TTL } = require('../../cache/keys');
+
+let _cachedProductsTtl = { value: 300, expiresAt: 0 };
+
+async function getProductsCacheTtl() {
+  const now = Date.now();
+  if (_cachedProductsTtl.expiresAt > now) {
+    return _cachedProductsTtl.value;
+  }
+  let ttl = TTL.PRODUCTS_LIST || 300;
+  try {
+    const settingRows = await query('SELECT setting_value FROM settings WHERE setting_key = ?', ['cache_ttl_products']);
+    if (settingRows && settingRows.length > 0 && settingRows[0].setting_value) {
+      ttl = parseInt(settingRows[0].setting_value, 10) || ttl;
+    }
+  } catch (e) {}
+  _cachedProductsTtl = { value: ttl, expiresAt: now + 60000 };
+  return ttl;
+}
+
+function triggerFrontendProductRevalidation(slug = null) {
+  const secret = process.env.REVALIDATION_SECRET || 'ecom_policy_secret_2026';
+  const frontendUrls = [
+    'http://127.0.0.1:3000',
+    process.env.FRONTEND_URL,
+  ].filter(Boolean);
+
+  for (const baseUrl of frontendUrls) {
+    try {
+      const qs = new URLSearchParams({ secret, tag: 'products', path: '/' });
+      if (slug) qs.set('slug', slug);
+      fetch(`${baseUrl.replace(/\/$/, '')}/api/revalidate?${qs.toString()}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => {});
+    } catch (_) {}
+  }
+}
+
+function computeTierPrice(originalPrice, tier) {
+  if (tier.tier_type === 'percent_off') {
+    const disc = (originalPrice * parseFloat(tier.value)) / 100;
+    return { unit_price: Math.max(0, originalPrice - disc), discount_applied: disc, source: `bulk_tier:${tier.tier_type}` };
+  }
+  if (tier.tier_type === 'flat_price') {
+    const unit = parseFloat(tier.value);
+    return { unit_price: unit, discount_applied: Math.max(0, originalPrice - unit), source: `bulk_tier:${tier.tier_type}` };
+  }
+  if (tier.tier_type === 'flat_off') {
+    const disc = parseFloat(tier.value);
+    return { unit_price: Math.max(0, originalPrice - disc), discount_applied: disc, source: `bulk_tier:${tier.tier_type}` };
+  }
+  return null;
+}
+
+function findBestBulkTier(bulkRows, variantId, role, qty = 1) {
+  let best = null;
+  for (const tier of bulkRows) {
+    if (tier.is_active !== 1) continue;
+    const tierVarId = tier.variant_id === null || tier.variant_id === undefined ? null : Number(tier.variant_id);
+    if (tierVarId !== null && tierVarId !== (variantId ? Number(variantId) : null)) continue;
+    if (tier.applies_to !== 'both' && tier.applies_to !== role) continue;
+    if (Number(tier.min_qty) > qty) continue;
+    if (tier.max_qty !== null && tier.max_qty !== undefined && Number(tier.max_qty) < qty) continue;
+    if (!best) {
+      best = tier;
+      continue;
+    }
+    const minDiff = Number(tier.min_qty) - Number(best.min_qty);
+    if (minDiff > 0 || (minDiff === 0 && (tierVarId || 0) > (Number(best.variant_id) || 0))) {
+      best = tier;
+    }
+  }
+  return best;
+}
+
+function findBestMoq(moqRows, variantId, retailerMoqOverride = null) {
+  let moq = 1;
+  const vId = variantId ? Number(variantId) : null;
+  let matched = null;
+  for (const row of moqRows) {
+    const rVarId = row.variant_id === null || row.variant_id === undefined ? null : Number(row.variant_id);
+    if (rVarId === vId && vId !== null) {
+      matched = row;
+      break;
+    }
+    if (rVarId === null && !matched) {
+      matched = row;
+    }
+  }
+  if (matched) moq = matched.min_qty;
+  if (retailerMoqOverride) moq = retailerMoqOverride;
+  return moq;
+}
 
 function getListProductsCacheKey(queryObj, user = null) {
   const {
@@ -26,9 +121,14 @@ function getListProductsCacheKey(queryObj, user = null) {
   } = queryObj;
   const stockVal = stock_status || in_stock || '';
   const statusVal = status !== undefined && status !== '' ? status : (is_active !== undefined ? is_active : '');
-  const uId = user?.id || 'guest';
-  const uRole = user?.role || 'guest';
-  return `products_list:${category_id}:${brand_id}:${badge_id}:${is_featured}:${search}:${sku}:${min_price}:${max_price}:${stockVal}:${min_rating}:${statusVal}:${created_from}:${created_to}:${sort}:${page}:${limit}:user_${uId}:role_${uRole}`;
+  const role = user?.role || 'guest';
+  let scope = 'role_public';
+  if (role === 'retailer' && user?.id) {
+    scope = `user_${user.id}:role_retailer`;
+  } else if (['admin', 'superadmin', 'inventory_manager'].includes(role)) {
+    scope = 'role_admin';
+  }
+  return `products_list:${category_id}:${brand_id}:${badge_id}:${is_featured}:${search}:${sku}:${min_price}:${max_price}:${stockVal}:${min_rating}:${statusVal}:${created_from}:${created_to}:${sort}:${page}:${limit}:${scope}`;
 }
 
 async function executeListProductsQuery(queryParams, user = null) {
@@ -270,49 +370,44 @@ async function executeListProductsQuery(queryParams, user = null) {
 
 async function revalidateAndWarmProductCache() {
   try {
+    // 1. Invalidate product & homepage caches non-blockingly using SCAN
+    await Promise.all([
+      purgePattern('products_list:*'),
+      purgePattern('products:*'),
+      purgePattern('homepage:sections:*')
+    ]);
+
+    _cachedProductsTtl.expiresAt = 0;
+
     if (redisClient && redisClient.status === 'ready') {
-      // 1. Purge all product list & detail caches
-      const patterns = ['products_list:*', 'products:*', 'products:list:*'];
-      for (const pattern of patterns) {
-        const keys = await redisClient.keys(pattern);
-        if (keys && keys.length > 0) {
-          await redisClient.del(...keys);
-          console.log(`[Cache] Invalidated ${keys.length} keys matching '${pattern}'`);
-        }
-      }
+      const ttl = await getProductsCacheTtl();
 
-      // 2. Fetch TTL from settings if configured
-      let ttl = 300;
-      try {
-        const settingRows = await query('SELECT setting_value FROM settings WHERE setting_key = ?', ['cache_ttl_products']);
-        if (settingRows && settingRows.length > 0 && settingRows[0].setting_value) {
-          ttl = parseInt(settingRows[0].setting_value, 10) || 300;
-        }
-      } catch (e) {}
-
-      // 3. Pre-warm default guest catalog (limit 20, newest, active only)
+      // 2. Pre-warm homepage (limit 12), default guest catalog (limit 20), and admin catalog (limit 50) in parallel
+      const homeParams = { page: 1, limit: 12, sort: 'created_at_desc' };
       const guestParams = { page: 1, limit: 20, sort: 'created_at_desc', is_active: 1 };
-      const guestData = await executeListProductsQuery(guestParams, null);
-      const guestCacheKey = getListProductsCacheKey(guestParams, null);
-      const guestResponse = { success: true, meta: { cached: false }, data: guestData };
-      await redisClient.setex(guestCacheKey, ttl, JSON.stringify(guestResponse));
-
-      // Also warm legacy key format
-      const legacyGuestKey = 'products_list::::::::created_at_desc:1:20:user_guest:role_guest';
-      await redisClient.setex(legacyGuestKey, ttl, JSON.stringify(guestResponse));
-
-      // 4. Pre-warm default admin catalog (limit 50, newest, all items)
       const adminParams = { page: 1, limit: 50, sort: 'created_at_desc', status: 'all' };
-      const adminData = await executeListProductsQuery(adminParams, { role: 'admin', id: 'admin' });
-      const adminCacheKey = getListProductsCacheKey(adminParams, { role: 'admin', id: 'admin' });
-      await redisClient.setex(adminCacheKey, ttl, JSON.stringify({ success: true, meta: { cached: false }, data: adminData }));
 
-      console.log('[Cache] Product catalog cache invalidated and regenerated successfully in Redis');
+      const [homeData, guestData, adminData] = await Promise.all([
+        executeListProductsQuery(homeParams, null),
+        executeListProductsQuery(guestParams, null),
+        executeListProductsQuery(adminParams, { role: 'admin', id: 'admin' })
+      ]);
 
-      // 5. Emit event to eventBus
-      const eventBus = require('../../events/bus');
-      eventBus.emit('product.changed', { timestamp: Date.now() });
+      await Promise.all([
+        redisClient.setex(getListProductsCacheKey(homeParams, null), ttl, JSON.stringify({ success: true, meta: { cached: false }, data: homeData })),
+        redisClient.setex(getListProductsCacheKey(guestParams, null), ttl, JSON.stringify({ success: true, meta: { cached: false }, data: guestData })),
+        redisClient.setex(getListProductsCacheKey(adminParams, { role: 'admin', id: 'admin' }), ttl, JSON.stringify({ success: true, meta: { cached: false }, data: adminData }))
+      ]);
+
+      console.log('[Cache] Product catalog cache invalidated and pre-warmed successfully in Redis');
     }
+
+    // 3. Emit event with skipPurge so listeners don't wipe the freshly warmed keys
+    const eventBus = require('../../events/bus');
+    eventBus.emit('product.changed', { timestamp: Date.now(), skipPurge: true });
+
+    // 4. Notify Next.js storefront to revalidate homepage/products (non-blocking)
+    triggerFrontendProductRevalidation();
   } catch (err) {
     console.warn('[Cache] Error in revalidateAndWarmProductCache:', err.message);
   }
@@ -320,20 +415,24 @@ async function revalidateAndWarmProductCache() {
 
 async function listProducts(req, res, next) {
   try {
+    const isRetailer = req.user?.role === 'retailer';
+    const isAdmin = req.user && ['admin', 'superadmin', 'inventory_manager'].includes(req.user.role);
     const cacheKey = getListProductsCacheKey(req.query, req.user);
 
     if (redisClient && redisClient.status === 'ready') {
       const cachedData = await redisClient.get(cacheKey);
       if (cachedData) {
-        console.log(`[Cache] HIT - Served from Redis: ${cacheKey}`);
         const parsedData = JSON.parse(cachedData);
         parsedData.meta = { cached: true };
-        res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+        if (isRetailer || isAdmin) {
+          res.set('Cache-Control', 'private, no-store');
+        } else {
+          res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+        }
         return res.json(parsedData);
       }
     }
 
-    console.log(`[Cache] MISS - Fetching from Database: ${cacheKey}`);
     const data = await executeListProductsQuery(req.query, req.user);
 
     const responseObj = {
@@ -342,97 +441,240 @@ async function listProducts(req, res, next) {
       data
     };
 
-    let ttl = 300;
-    try {
-      const settingRows = await query('SELECT setting_value FROM settings WHERE setting_key = ?', ['cache_ttl_products']);
-      if (settingRows && settingRows.length > 0 && settingRows[0].setting_value) {
-        ttl = parseInt(settingRows[0].setting_value, 10) || 300;
-      }
-    } catch (e) {}
+    const ttl = await getProductsCacheTtl();
 
     if (redisClient && redisClient.status === 'ready') {
       await redisClient.setex(cacheKey, ttl, JSON.stringify(responseObj));
     }
 
-    res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+    if (isRetailer || isAdmin) {
+      res.set('Cache-Control', 'private, no-store');
+    } else {
+      res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+    }
     res.json(responseObj);
   } catch (error) {
     next(error);
   }
 }
 
-async function getProductBySlug(req, res, next) {
-  try {
-    const { slug } = req.params;
-    const products = await query(
-      `SELECT p.*, c.name as category_name, b.name as brand_name,
-              (SELECT ROUND(AVG(rating),1) FROM product_reviews WHERE product_id = p.id AND status = 'approved') as avg_rating,
-              (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'approved') as review_count
-       FROM products p
-       LEFT JOIN categories c ON p.category_id = c.id
-       LEFT JOIN brands b ON p.brand_id = b.id
-       WHERE (p.slug = ? OR p.id = ?) AND p.deleted_at IS NULL AND p.is_active = 1
-         AND (p.visible_to_resellers = 1 OR ? <> 'retailer')`,
-      [slug, slug, req.user?.role || 'guest']
-    );
+async function fetchBaseProductDetail(slugOrId) {
+  const isNumericId = /^\d+$/.test(String(slugOrId));
+  const whereCol = isNumericId ? 'p.id = ?' : 'p.slug = ?';
 
-    if (products.length === 0) {
-      return res.status(404).json({ success: false, message: 'Product not found' });
-    }
+  const products = await query(
+    `SELECT p.*, c.name as category_name, c.slug as category_slug, b.name as brand_name,
+            (SELECT ROUND(AVG(rating),1) FROM product_reviews WHERE product_id = p.id AND status = 'approved') as avg_rating,
+            (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'approved') as review_count
+     FROM products p
+     LEFT JOIN categories c ON p.category_id = c.id
+     LEFT JOIN brands b ON p.brand_id = b.id
+     WHERE ${whereCol} AND p.deleted_at IS NULL AND p.is_active = 1
+     LIMIT 1`,
+    [slugOrId]
+  );
 
-    const product = products[0];
-    const images = await query('SELECT * FROM product_images WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC', [product.id]);
-    const variantRows = await query('SELECT * FROM product_variants WHERE product_id = ? ORDER BY id ASC', [product.id]);
-    
-    // Fetch attached badges
-    const badges = await query(
+  if (products.length === 0) return null;
+
+  const product = products[0];
+
+  // Fetch all related datasets in parallel instead of sequentially
+  const [images, variantRows, badges, moqRows, bulkRows] = await Promise.all([
+    query('SELECT * FROM product_images WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC', [product.id]),
+    query('SELECT * FROM product_variants WHERE product_id = ? ORDER BY id ASC', [product.id]),
+    query(
       `SELECT bd.id, bd.name, bd.badge_text, bd.bg_color, bd.text_color, bd.icon
        FROM product_badges pb
        JOIN badges bd ON pb.badge_id = bd.id
        WHERE pb.product_id = ? AND bd.is_active = 1`,
       [product.id]
+    ),
+    query('SELECT variant_id, min_qty FROM product_moq WHERE product_id = ?', [product.id]),
+    query(
+      `SELECT * FROM product_bulk_pricing
+       WHERE product_id = ? AND is_active = 1
+       ORDER BY min_qty DESC, variant_id DESC`,
+      [product.id]
+    )
+  ]);
+
+  product.badges = badges || [];
+
+  // Fetch ALL variant attributes in ONE batched query (eliminates N+1)
+  const attrMap = {};
+  if (variantRows.length > 0) {
+    const varIds = variantRows.map(v => v.id);
+    const attrRows = await query(
+      `SELECT vav.variant_id, ag.name as \`group\`, av.value, av.display_name
+       FROM variant_attribute_values vav
+       JOIN attribute_values av ON vav.attribute_value_id = av.id
+       JOIN attribute_groups ag ON av.group_id = ag.id
+       WHERE vav.variant_id IN (${varIds.map(() => '?').join(',')})
+       ORDER BY ag.id ASC`,
+      varIds
     );
-    product.badges = badges || [];
-
-    // Enrich each variant with its attribute values
-    const variants = await Promise.all(variantRows.map(async (v) => {
-      const attrs = await query(
-        `SELECT ag.name as \`group\`, av.value, av.display_name
-         FROM variant_attribute_values vav
-         JOIN attribute_values av ON vav.attribute_value_id = av.id
-         JOIN attribute_groups ag ON av.group_id = ag.id
-         WHERE vav.variant_id = ?
-         ORDER BY ag.id ASC`,
-        [v.id]
-      );
-      const price = await resolvePrice({
-        user: req.user || null,
-        product,
-        variant: v,
-        qty: 1
+    for (const row of attrRows) {
+      if (!attrMap[row.variant_id]) attrMap[row.variant_id] = [];
+      attrMap[row.variant_id].push({
+        group: row.group,
+        value: row.value,
+        display_name: row.display_name
       });
-      return {
-        ...v,
-        attributes: attrs,
-        resolved_price: price.unit_price,
-        original_price: price.original_price,
-        discount_applied: price.discount_applied,
-        pricing_source: price.source,
-        moq: price.moq
-      };
-    }));
+    }
+  }
 
-    // ── Attach reseller_price for retailer users ─────────────────────────────
-    if (req.user && req.user.role === 'retailer') {
+  const variants = variantRows.map(v => {
+    const originalPrice = parseFloat(v.price);
+    const retailSalePrice = parseFloat(v.sale_price || v.price);
+    let unitPrice = retailSalePrice;
+    let source = retailSalePrice < originalPrice ? 'sale_price' : 'base_price';
+    let discountApplied = Math.max(0, originalPrice - retailSalePrice);
+
+    const tier = findBestBulkTier(bulkRows, v.id, 'customer', 1);
+    if (tier) {
+      const tp = computeTierPrice(originalPrice, tier);
+      if (tp) {
+        unitPrice = tp.unit_price;
+        discountApplied = tp.discount_applied;
+        source = tp.source;
+      }
+    }
+
+    return {
+      ...v,
+      attributes: attrMap[v.id] || [],
+      resolved_price: unitPrice,
+      original_price: originalPrice,
+      discount_applied: discountApplied,
+      pricing_source: source,
+      moq: findBestMoq(moqRows, v.id, null)
+    };
+  });
+
+  return { product, images, variants, _moqRows: moqRows, _bulkRows: bulkRows };
+}
+
+async function getProductBySlug(req, res, next) {
+  try {
+    const { slug } = req.params;
+    const isRetailer = req.user && req.user.role === 'retailer';
+    const cacheKey = `products:detail:${slug}`;
+
+    let baseData = null;
+    let servedFromCache = false;
+
+    if (redisClient && redisClient.status === 'ready') {
       try {
-        const priceRes = await resolvePrice({ user: req.user, product, qty: 1 });
-        product.reseller_price = priceRes.unit_price;
-        product.moq             = priceRes.moq;
-      } catch (e) { /* best-effort */ }
+        const cached = await redisClient.get(cacheKey);
+        if (cached) {
+          baseData = JSON.parse(cached);
+          servedFromCache = true;
+        }
+      } catch (_) {}
+    }
+
+    if (!baseData) {
+      baseData = await fetchBaseProductDetail(slug);
+      if (!baseData) {
+        return res.status(404).json({ success: false, message: 'Product not found' });
+      }
+      if (redisClient && redisClient.status === 'ready') {
+        const ttl = TTL.PRODUCT_DETAIL || 600;
+        redisClient.setex(cacheKey, ttl, JSON.stringify(baseData)).catch(() => {});
+      }
+    }
+
+    // Clone minimal outer object so cached baseData is never mutated
+    const product = { ...baseData.product };
+    const images = baseData.images;
+    let variants = baseData.variants;
+    const moqRows = baseData._moqRows || [];
+    const bulkRows = baseData._bulkRows || [];
+
+    if (isRetailer) {
+      if (Number(product.visible_to_resellers) === 0) {
+        return res.status(404).json({ success: false, message: 'Product not found' });
+      }
+
+      // Fetch reseller profile & product discount ONCE (2 parallel queries instead of N*3)
+      const [profileRows, customDiscRows] = await Promise.all([
+        query('SELECT * FROM reseller_profiles WHERE user_id = ? AND status = "approved" LIMIT 1', [req.user.id]),
+        query('SELECT * FROM reseller_product_discount WHERE reseller_id = ? AND product_id = ? LIMIT 1', [req.user.id, product.id])
+      ]);
+
+      const approvedProfile = profileRows.length > 0 ? profileRows[0] : null;
+      const role = approvedProfile ? 'retailer' : 'customer';
+      const customDiscount = customDiscRows.length > 0 ? customDiscRows[0] : null;
+      const moqOverride = approvedProfile?.moq_override || null;
+
+      const applyRetailerPricing = (orig, retailSale, varId) => {
+        let unitPrice = retailSale;
+        let source = retailSale < orig ? 'sale_price' : 'base_price';
+        let discountApplied = Math.max(0, orig - retailSale);
+
+        const tier = findBestBulkTier(bulkRows, varId, role, 1);
+        if (tier) {
+          const tp = computeTierPrice(orig, tier);
+          if (tp) {
+            return { ...tp, original_price: orig, moq: findBestMoq(moqRows, varId, moqOverride) };
+          }
+        }
+        if (role === 'retailer') {
+          if (customDiscount) {
+            const val = parseFloat(customDiscount.discount_value);
+            const discAmt = customDiscount.discount_type === 'percent' ? (orig * val) / 100 : val;
+            unitPrice = Math.max(0, orig - discAmt);
+            discountApplied = discAmt;
+            source = 'reseller_product_discount';
+          } else if (approvedProfile?.has_special_price && approvedProfile?.global_discount_type) {
+            const val = parseFloat(approvedProfile.global_discount_value);
+            const discAmt = approvedProfile.global_discount_type === 'percent' ? (orig * val) / 100 : val;
+            unitPrice = Math.max(0, orig - discAmt);
+            discountApplied = discAmt;
+            source = 'reseller_global_discount';
+          }
+        }
+        return {
+          unit_price: unitPrice,
+          original_price: orig,
+          discount_applied: discountApplied,
+          source,
+          moq: findBestMoq(moqRows, varId, moqOverride)
+        };
+      };
+
+      const prodPrice = applyRetailerPricing(
+        parseFloat(product.base_price),
+        parseFloat(product.sale_price || product.base_price),
+        null
+      );
+      product.reseller_price = prodPrice.unit_price;
+      product.moq = prodPrice.moq;
+
+      variants = variants.map(v => {
+        const vp = applyRetailerPricing(
+          parseFloat(v.price),
+          parseFloat(v.sale_price || v.price),
+          v.id
+        );
+        return {
+          ...v,
+          resolved_price: vp.unit_price,
+          original_price: vp.original_price,
+          discount_applied: vp.discount_applied,
+          pricing_source: vp.source,
+          moq: vp.moq
+        };
+      });
+
+      res.set('Cache-Control', 'private, no-store');
+    } else {
+      res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
     }
 
     res.json({
       success: true,
+      meta: { cached: servedFromCache },
       data: {
         product,
         images,
@@ -611,6 +853,8 @@ async function uploadProductImage(req, res, next) {
       [id, imageUrl, alt_text || null, sort_order || 0, is_primary ? 1 : 0]
     );
 
+    await revalidateAndWarmProductCache();
+
     res.status(201).json({ success: true, message: 'Product image uploaded', data: { id: result.insertId, url: imageUrl } });
   } catch (error) {
     next(error);
@@ -621,6 +865,7 @@ async function deleteProductImage(req, res, next) {
   try {
     const { id, imgId } = req.params;
     await query('DELETE FROM product_images WHERE id = ? AND product_id = ?', [imgId, id]);
+    await revalidateAndWarmProductCache();
     res.json({ success: true, message: 'Image deleted' });
   } catch (error) {
     next(error);
@@ -641,6 +886,8 @@ async function reorderProductImages(req, res, next) {
         [img.sort_order, img.is_primary ? 1 : 0, img.id, id]
       );
     }
+
+    await revalidateAndWarmProductCache();
 
     res.json({ success: true, message: 'Images reordered' });
   } catch (error) {
@@ -922,9 +1169,7 @@ async function importProducts(req, res, next) {
       importedCount++;
     }
 
-    // Emit ONE SINGLE batched event for cache invalidation per §6.9
-    eventBus.emit('product.changed', { batch_import: true, count: importedCount });
-
+    // Invalidate & pre-warm once (revalidateAndWarmProductCache emits product.changed with skipPurge)
     await revalidateAndWarmProductCache();
 
     res.json({

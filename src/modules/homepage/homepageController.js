@@ -1,42 +1,66 @@
 const { query } = require('../../config/db');
+const { getOrSet, purgePattern } = require('../../cache/cacheAside');
+
+const HOMEPAGE_CACHE_KEY = 'homepage:sections:public';
+const HOMEPAGE_CACHE_TTL = 300; // 5 minutes
+
+async function invalidateHomepageCache() {
+  await purgePattern('homepage:sections:*');
+}
 
 class HomepageController {
   
-  // PUBLIC
+  // PUBLIC (Redis-cached + single batched query for all section products)
   async getHomepageData(req, res, next) {
     try {
-      const sections = await query(
-        `SELECT * FROM homepage_sections WHERE is_active = 1 ORDER BY sort_order ASC, id ASC`
-      );
-      
-      const formattedSections = [];
+      const formattedSections = await getOrSet(HOMEPAGE_CACHE_KEY, HOMEPAGE_CACHE_TTL, async () => {
+        const sections = await query(
+          `SELECT * FROM homepage_sections WHERE is_active = 1 ORDER BY sort_order ASC, id ASC`
+        );
 
-      for (const sec of sections) {
-        const baseSec = {
+        const parsedSections = sections.map(sec => ({
           ...sec,
           config_data: typeof sec.config_data === 'string' ? JSON.parse(sec.config_data) : sec.config_data
-        };
+        }));
 
-        if (sec.type === 'product_section') {
-          // Fetch products via the assigned tag in config_data
-          let products = [];
-          if (baseSec.config_data && baseSec.config_data.tag_id) {
-            products = await query(
-              `SELECT p.id, p.name, p.slug, p.base_price, p.sale_price, p.product_type, 
-                      (SELECT url FROM product_images WHERE product_id = p.id ORDER BY is_primary DESC LIMIT 1) AS primary_image, (SELECT ROUND(AVG(rating),1) FROM product_reviews WHERE product_id = p.id AND status = 'approved') as avg_rating, (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'approved') as review_count
-               FROM product_section_tags pt
-               JOIN products p ON pt.product_id = p.id
-               WHERE pt.tag_id = ? AND p.is_active = 1 AND p.deleted_at IS NULL
-               ORDER BY p.id DESC`,
-               [baseSec.config_data.tag_id]
-            );
+        const tagIds = [...new Set(
+          parsedSections
+            .filter(sec => sec.type === 'product_section' && sec.config_data?.tag_id)
+            .map(sec => sec.config_data.tag_id)
+        )];
+
+        const productsByTag = {};
+        if (tagIds.length > 0) {
+          const rows = await query(
+            `SELECT pt.tag_id, p.id, p.name, p.slug, p.base_price, p.sale_price, p.product_type, p.stock_qty,
+                    c.name AS category_name,
+                    (SELECT url FROM product_images WHERE product_id = p.id ORDER BY is_primary DESC, sort_order ASC LIMIT 1) AS primary_image,
+                    (SELECT ROUND(AVG(rating),1) FROM product_reviews WHERE product_id = p.id AND status = 'approved') AS avg_rating,
+                    (SELECT COUNT(*) FROM product_reviews WHERE product_id = p.id AND status = 'approved') AS review_count
+             FROM product_section_tags pt
+             JOIN products p ON pt.product_id = p.id
+             LEFT JOIN categories c ON p.category_id = c.id
+             WHERE pt.tag_id IN (${tagIds.map(() => '?').join(',')}) AND p.is_active = 1 AND p.deleted_at IS NULL
+             ORDER BY p.id DESC`,
+            tagIds
+          );
+          for (const row of rows) {
+            const { tag_id, ...prod } = row;
+            if (!productsByTag[tag_id]) productsByTag[tag_id] = [];
+            productsByTag[tag_id].push(prod);
           }
-          baseSec.products = products;
         }
 
-        formattedSections.push(baseSec);
-      }
+        return parsedSections.map(sec => {
+          if (sec.type === 'product_section') {
+            const tagId = sec.config_data?.tag_id;
+            return { ...sec, products: tagId ? (productsByTag[tagId] || []) : [] };
+          }
+          return sec;
+        });
+      });
 
+      res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
       res.json({ success: true, data: formattedSections });
     } catch (err) {
       next(err);
@@ -97,6 +121,7 @@ class HomepageController {
 
       // No more homepage_section_products. Tag association is saved in configJson.
       
+      await invalidateHomepageCache();
       res.json({ success: true, data: { id: sectionId } });
     } catch (err) {
       next(err);
@@ -116,6 +141,7 @@ class HomepageController {
       
       // No more homepage_section_products.
       
+      await invalidateHomepageCache();
       res.json({ success: true });
     } catch (err) {
       next(err);
@@ -126,6 +152,7 @@ class HomepageController {
     try {
       const { id } = req.params;
       await query(`DELETE FROM homepage_sections WHERE id=?`, [id]);
+      await invalidateHomepageCache();
       res.json({ success: true });
     } catch (err) {
       next(err);
@@ -140,6 +167,7 @@ class HomepageController {
           await query(`UPDATE homepage_sections SET sort_order=? WHERE id=?`, [u.sort_order, u.id]);
         }
       }
+      await invalidateHomepageCache();
       res.json({ success: true });
     } catch (err) {
       next(err);

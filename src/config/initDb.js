@@ -935,6 +935,55 @@ async function initDb() {
   } catch (e) {
     // Ignore if column already exists
   }
+  try {
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS gallery_images (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        image_url       VARCHAR(500) NOT NULL,
+        storage_key     VARCHAR(300) NULL,
+        title           VARCHAR(255) NULL,
+        alt_text        VARCHAR(300) NULL,
+        caption         TEXT NULL,
+        description     TEXT NULL,
+        category        VARCHAR(100) NULL,
+        tags            VARCHAR(500) NULL,
+        seo_filename    VARCHAR(200) NULL,
+        link_url        VARCHAR(500) NULL,
+        width           INT UNSIGNED NULL,
+        height          INT UNSIGNED NULL,
+        file_size       INT UNSIGNED NULL,
+        original_size   INT UNSIGNED NULL,
+        mime_type       VARCHAR(80) DEFAULT 'image/avif',
+        sort_order      INT DEFAULT 0,
+        is_active       TINYINT(1) DEFAULT 1,
+        created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_gallery_active_sort (is_active, sort_order, id),
+        INDEX idx_gallery_category (category)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+  } catch (e) {
+    // Ignore if table already exists
+  }
+  try {
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS homepage_reviews (
+        id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        author_name  VARCHAR(150) NOT NULL,
+        author_role  VARCHAR(150) NULL,
+        avatar_url   VARCHAR(500) NULL,
+        quote        TEXT NOT NULL,
+        rating       TINYINT UNSIGNED DEFAULT 5,
+        sort_order   INT DEFAULT 0,
+        is_active    TINYINT(1) DEFAULT 1,
+        created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_hr_active_sort (is_active, sort_order, id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+  } catch (e) {
+    // Ignore if table already exists
+  }
   console.log(`[DB Init] All ${tables.length} tables verified/created successfully.`);
 
   // Seed default settings per §2.11
@@ -1015,7 +1064,11 @@ async function initDb() {
     { name: 'idx_user_id', table: 'orders', cols: '(user_id, id)' },
     { name: 'idx_payment_status_id', table: 'orders', cols: '(payment_status, id)' },
     { name: 'idx_product_primary_img', table: 'product_images', cols: '(product_id, is_primary, sort_order)' },
-    { name: 'idx_label_active', table: 'shipping_presets', cols: '(label, is_active)' }
+    { name: 'idx_label_active', table: 'shipping_presets', cols: '(label, is_active)' },
+    { name: 'idx_product_status_rating', table: 'product_reviews', cols: '(product_id, status, rating)' },
+    { name: 'idx_product_active', table: 'product_variants', cols: '(product_id, is_active)' },
+    { name: 'idx_prod_lookup', table: 'product_bulk_pricing', cols: '(product_id, is_active, applies_to, min_qty)' },
+    { name: 'idx_tag_product', table: 'product_section_tags', cols: '(tag_id, product_id)' }
   ];
   for (const idx of ensureIndexes) {
     try {

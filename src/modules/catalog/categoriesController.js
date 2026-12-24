@@ -1,26 +1,34 @@
 const { query } = require('../../config/db');
+const { getOrSet } = require('../../cache/cacheAside');
+const { KEYS, TTL } = require('../../cache/keys');
+const eventBus = require('../../events/bus');
 
 async function listCategories(req, res, next) {
   try {
-    const categories = await query('SELECT * FROM categories ORDER BY sort_order ASC, name ASC');
+    const data = await getOrSet(KEYS.categoriesTree(), TTL.CATEGORIES_TREE, async () => {
+      const categories = await query('SELECT * FROM categories ORDER BY sort_order ASC, name ASC');
 
-    // Build hierarchical tree
-    const categoryMap = {};
-    const tree = [];
+      // Build hierarchical tree
+      const categoryMap = {};
+      const tree = [];
 
-    categories.forEach((cat) => {
-      categoryMap[cat.id] = { ...cat, children: [] };
+      categories.forEach((cat) => {
+        categoryMap[cat.id] = { ...cat, children: [] };
+      });
+
+      categories.forEach((cat) => {
+        if (cat.parent_id && categoryMap[cat.parent_id]) {
+          categoryMap[cat.parent_id].children.push(categoryMap[cat.id]);
+        } else {
+          tree.push(categoryMap[cat.id]);
+        }
+      });
+
+      return { categories: tree, raw: categories };
     });
 
-    categories.forEach((cat) => {
-      if (cat.parent_id && categoryMap[cat.parent_id]) {
-        categoryMap[cat.parent_id].children.push(categoryMap[cat.id]);
-      } else {
-        tree.push(categoryMap[cat.id]);
-      }
-    });
-
-    res.json({ success: true, data: { categories: tree, raw: categories } });
+    res.set('Cache-Control', 'public, s-maxage=120, stale-while-revalidate=600');
+    res.json({ success: true, data });
   } catch (error) {
     next(error);
   }
@@ -52,6 +60,7 @@ async function createCategory(req, res, next) {
       [parent_id || null, name, slug, description || null, image || null, banner_image || null, meta_title || null, meta_desc || null, sort_order || 0, is_active !== undefined ? is_active : 1]
     );
 
+    eventBus.emit('category.changed', { id: result.insertId });
     res.status(201).json({ success: true, message: 'Category created', data: { id: result.insertId } });
   } catch (error) {
     next(error);
@@ -68,6 +77,7 @@ async function updateCategory(req, res, next) {
       [parent_id, name, slug, description, image, banner_image, meta_title, meta_desc, sort_order, is_active, id]
     );
 
+    eventBus.emit('category.changed', { id });
     res.json({ success: true, message: 'Category updated successfully' });
   } catch (error) {
     next(error);
@@ -78,6 +88,7 @@ async function deleteCategory(req, res, next) {
   try {
     const { id } = req.params;
     await query('DELETE FROM categories WHERE id = ?', [id]);
+    eventBus.emit('category.changed', { id });
     res.json({ success: true, message: 'Category deleted' });
   } catch (error) {
     next(error);
@@ -95,6 +106,7 @@ async function reorderCategories(req, res, next) {
       await query('UPDATE categories SET sort_order = ? WHERE id = ?', [item.sort_order, item.id]);
     }
 
+    eventBus.emit('category.changed', { reorder: true });
     res.json({ success: true, message: 'Categories reordered successfully' });
   } catch (error) {
     next(error);

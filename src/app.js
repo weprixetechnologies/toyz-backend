@@ -39,27 +39,40 @@ const floatingWidgetsRoutes = require('./modules/floatingWidgets/floatingWidgets
 const leadsRoutes = require('./modules/leads/leadsRoutes');
 const policiesRoutes = require('./modules/policies/policiesRoutes');
 const inventoryWebhookRoutes = require('./modules/webhooks/inventoryWebhookRoutes');
+const galleryRoutes = require('./modules/gallery/galleryRoutes');
+const homepageReviewsRoutes = require('./modules/homepageReviews/homepageReviewsRoutes');
 const { initPoliciesTable } = require('./modules/policies/policiesModel');
+const { initGalleryTable } = require('./modules/gallery/galleryModel');
+const { initHomepageReviewsTable } = require('./modules/homepageReviews/homepageReviewsModel');
 
 const app = express();
 
 // Global Middleware
-app.use(cors({ origin: true, credentials: true }));
+app.use(cors({ origin: true, credentials: true, maxAge: 86400 }));
 
-// Lightweight Gzip compression for JSON responses >= 1KB
+// Lightweight Gzip compression for JSON responses >= 1KB (single serialization + fast level)
 app.use((req, res, next) => {
   const acceptEncoding = req.headers['accept-encoding'] || '';
   if (!acceptEncoding.includes('gzip')) return next();
 
   const originalJson = res.json.bind(res);
   res.json = (body) => {
-    const jsonStr = JSON.stringify(body);
-    if (!jsonStr || Buffer.byteLength(jsonStr) < 1024 || res.headersSent) {
+    if (res.headersSent) return res;
+    let jsonStr;
+    try {
+      jsonStr = JSON.stringify(body);
+    } catch (e) {
       return originalJson(body);
     }
-    zlib.gzip(jsonStr, (err, compressed) => {
-      if (err || res.headersSent) {
-        return originalJson(body);
+    if (!jsonStr || Buffer.byteLength(jsonStr) < 1024) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.end(jsonStr);
+    }
+    zlib.gzip(jsonStr, { level: 4 }, (err, compressed) => {
+      if (res.headersSent) return;
+      if (err) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.end(jsonStr);
       }
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Vary', 'Accept-Encoding');
@@ -123,6 +136,8 @@ initEventListeners();
 const { syncGatewaysToDb } = require('./modules/payments/gateways');
 syncGatewaysToDb();
 initPoliciesTable();
+initGalleryTable();
+initHomepageReviewsTable();
 
 // Mount API v1 Routes
 app.use('/api/v1/auth', authRoutes);
@@ -159,6 +174,8 @@ app.use('/api/v1/newsletter', newsletterRoutes);
 app.use('/api/v1/floating-widgets', floatingWidgetsRoutes);
 app.use('/api/v1/leads', leadsRoutes);
 app.use('/api/v1/policies', policiesRoutes);
+app.use('/api/v1/gallery', galleryRoutes);
+app.use('/api/v1/homepage-reviews', homepageReviewsRoutes);
 app.use('/api/v1', inventoryWebhookRoutes);
 
 // Health Check & Sitemap Routes

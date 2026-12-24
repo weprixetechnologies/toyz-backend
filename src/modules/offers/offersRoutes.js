@@ -22,5 +22,6 @@ router.post('/admin/coupons', authMiddleware, roleGuard('admin', 'superadmin'), 
 router.put('/admin/coupons/:id', authMiddleware, roleGuard('admin', 'superadmin'), activityLogger('offers', 'update_coupon'), offersController.updateCoupon);
 router.delete('/admin/coupons/:id', authMiddleware, roleGuard('superadmin'), activityLogger('offers', 'delete_coupon'), offersController.deleteCoupon);
 router.post('/admin/coupons/bulk-generate', authMiddleware, roleGuard('admin', 'superadmin'), activityLogger('offers', 'bulk_generate_coupons'), offersController.bulkGenerateCoupons);
+router.post('/admin/coupons/check-and-fix', authMiddleware, roleGuard('admin', 'superadmin'), activityLogger('offers', 'check_and_fix_coupons'), offersController.checkAndFixCoupons);
 
 module.exports = router;

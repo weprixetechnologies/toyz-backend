@@ -30,6 +30,7 @@ class SeoController {
         { url: '/', priority: '1.0', changefreq: 'daily' },
         { url: '/products', priority: '0.9', changefreq: 'daily' },
         { url: '/categories', priority: '0.8', changefreq: 'weekly' },
+        { url: '/gallery', priority: '0.8', changefreq: 'weekly' },
         { url: '/blogs', priority: '0.8', changefreq: 'daily' },
         { url: '/about', priority: '0.5', changefreq: 'monthly' },
         { url: '/contact', priority: '0.5', changefreq: 'monthly' }
@@ -43,15 +44,45 @@ class SeoController {
         );
       } catch (_) {}
 
+      // Fetch active gallery images for Google Image Sitemap
+      let galleryImages = [];
+      try {
+        galleryImages = await db.query(
+          `SELECT image_url, title, caption, alt_text, updated_at FROM gallery_images WHERE is_active = 1 ORDER BY sort_order ASC, id DESC LIMIT 1000`
+        );
+      } catch (_) {}
+
+      const escapeXml = (str = '') =>
+        String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
+
       let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
-      xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
+      xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">\n`;
 
       // Static pages XML
       for (const page of staticPages) {
         xml += `  <url>\n`;
-        xml += `    <loc>${baseUrl}${page.url}</loc>\n`;
+        xml += `    <loc>${escapeXml(baseUrl + page.url)}</loc>\n`;
         xml += `    <changefreq>${page.changefreq}</changefreq>\n`;
         xml += `    <priority>${page.priority}</priority>\n`;
+        if (page.url === '/gallery' && galleryImages && galleryImages.length > 0) {
+          for (const g of galleryImages) {
+            if (!g.image_url) continue;
+            xml += `    <image:image>\n`;
+            xml += `      <image:loc>${escapeXml(g.image_url)}</image:loc>\n`;
+            if (g.title || g.alt_text) {
+              xml += `      <image:title>${escapeXml(g.title || g.alt_text)}</image:title>\n`;
+            }
+            if (g.caption || g.alt_text) {
+              xml += `      <image:caption>${escapeXml(g.caption || g.alt_text)}</image:caption>\n`;
+            }
+            xml += `    </image:image>\n`;
+          }
+        }
         xml += `  </url>\n`;
       }
 

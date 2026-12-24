@@ -52,11 +52,11 @@ function normalizeAvifKey(key = '') {
  */
 async function compressToAvif(buffer, options = {}) {
   const {
-    quality = 85,              // Visually lossless sweet spot
+    quality = 75,              // Visually sharp sweet spot with much smaller payloads
     effort = 4,               // Balanced fast encoding
-    chromaSubsampling = '4:4:4', // Full color detail for banners, text, edges
-    maxWidth = 3840,           // 4K safe clamp (without enlargement)
-    maxHeight = 3840
+    chromaSubsampling = '4:2:0', // Standard web subsampling — significantly faster decode & smaller files
+    maxWidth = 1600,           // Practical web max width (without enlargement)
+    maxHeight = 1600
   } = options;
 
   let pipeline = sharp(buffer)

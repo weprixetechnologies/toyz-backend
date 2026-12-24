@@ -8,7 +8,7 @@ const pool = mysql.createPool({
   password: process.env.DB_PASS || '',
   database: process.env.DB_NAME || 'ecom_vishal',
   waitForConnections: true,
-  connectionLimit: 10,
+  connectionLimit: parseInt(process.env.DB_POOL_LIMIT || '25', 10),
   queueLimit: 0,
   namedPlaceholders: true
 });

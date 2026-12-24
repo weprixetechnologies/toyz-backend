@@ -25,10 +25,18 @@ async function getOrSet(key, ttl, fetchFn) {
 async function purgePattern(pattern) {
   try {
     if (redisClient && redisClient.status === 'ready') {
-      const keys = await redisClient.keys(pattern);
-      if (keys.length > 0) {
-        await redisClient.del(...keys);
-        console.log(`[CacheAside Purged] Pattern '${pattern}': deleted ${keys.length} key(s)`);
+      let cursor = '0';
+      let deletedCount = 0;
+      do {
+        const [nextCursor, keys] = await redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+        cursor = nextCursor;
+        if (keys && keys.length > 0) {
+          await redisClient.del(...keys);
+          deletedCount += keys.length;
+        }
+      } while (cursor !== '0');
+      if (deletedCount > 0) {
+        console.log(`[CacheAside Purged] Pattern '${pattern}': deleted ${deletedCount} key(s)`);
       }
     }
   } catch (err) {

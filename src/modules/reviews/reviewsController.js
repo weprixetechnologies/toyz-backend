@@ -1,4 +1,5 @@
 const { query } = require('../../config/db');
+const eventBus = require('../../events/bus');
 
 async function listProductReviews(req, res, next) {
   try {
@@ -122,6 +123,7 @@ async function approveReview(req, res, next) {
   try {
     const { id } = req.params;
     await query("UPDATE product_reviews SET status = 'approved' WHERE id = ?", [id]);
+    eventBus.emit('product.changed', { reviewId: id });
     res.json({ success: true, message: 'Review approved' });
   } catch (error) {
     next(error);
@@ -133,6 +135,7 @@ async function rejectReview(req, res, next) {
     const { id } = req.params;
     const { note } = req.body;
     await query("UPDATE product_reviews SET status = 'rejected', admin_note = ? WHERE id = ?", [note || null, id]);
+    eventBus.emit('product.changed', { reviewId: id });
     res.json({ success: true, message: 'Review rejected' });
   } catch (error) {
     next(error);
@@ -143,6 +146,7 @@ async function deleteReview(req, res, next) {
   try {
     const { id } = req.params;
     await query('DELETE FROM product_reviews WHERE id = ?', [id]);
+    eventBus.emit('product.changed', { reviewId: id });
     res.json({ success: true, message: 'Review deleted' });
   } catch (error) {
     next(error);

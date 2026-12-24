@@ -1,4 +1,5 @@
 const { query } = require('../../config/db');
+const eventBus = require('../../events/bus');
 
 class SectionTagsController {
   
@@ -47,6 +48,7 @@ class SectionTagsController {
         `UPDATE section_tags SET name=?, slug=?, description=?, is_active=? WHERE id=?`,
         [name, slug, description || null, is_active === undefined ? 1 : is_active, id]
       );
+      eventBus.emit('homepage.changed', { tagId: id });
       res.json({ success: true });
     } catch (err) {
       if (err.code === 'ER_DUP_ENTRY') {
@@ -60,6 +62,7 @@ class SectionTagsController {
     try {
       const { id } = req.params;
       await query(`DELETE FROM section_tags WHERE id=?`, [id]);
+      eventBus.emit('homepage.changed', { tagId: id });
       res.json({ success: true });
     } catch (err) {
       next(err);
@@ -75,6 +78,7 @@ class SectionTagsController {
           await query(`INSERT IGNORE INTO product_section_tags (tag_id, product_id) VALUES (?, ?)`, [id, prodId]);
         }
       }
+      eventBus.emit('homepage.changed', { tagId: id });
       res.json({ success: true });
     } catch(err) {
       next(err);
@@ -89,6 +93,7 @@ class SectionTagsController {
         const placeholders = productIds.map(() => '?').join(',');
         await query(`DELETE FROM product_section_tags WHERE tag_id=? AND product_id IN (${placeholders})`, [id, ...productIds]);
       }
+      eventBus.emit('homepage.changed', { tagId: id });
       res.json({ success: true });
     } catch(err) {
       next(err);
